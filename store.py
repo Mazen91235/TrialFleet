@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -23,8 +24,9 @@ CREATE TABLE IF NOT EXISTS trials (
     phase TEXT NOT NULL, status TEXT NOT NULL, metrics TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS qualifications (
     trial INTEGER PRIMARY KEY REFERENCES trials(id),
-    device TEXT NOT NULL REFERENCES devices(id));
+    device TEXT NOT NULL REFERENCES devices(id), baseline TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS qualifications_by_device ON qualifications(device,trial);
+CREATE TABLE IF NOT EXISTS qualification_specs (id TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, trial INTEGER NOT NULL REFERENCES trials(id),
     device TEXT NOT NULL REFERENCES devices(id), status TEXT NOT NULL,
@@ -45,16 +47,29 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class Store:
-    def __init__(self, path, campaign, clock=time.time, lease_seconds=95):
+    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.workers_path = Path(workers_path).resolve() if workers_path is not None else None
+        if self.workers_path == self.path.resolve():
+            raise ValueError("The worker registry and campaign database must be different files")
+        if self.workers_path:
+            self.workers_path.parent.mkdir(parents=True, exist_ok=True)
+        self.registry = "workers" if self.workers_path else "main"
         self.campaign = campaign
         self.clock = clock
         self.lease_seconds = lease_seconds
+        spec = campaign.get("qualification")
+        self.baseline = fingerprint([campaign["adapter"], spec]) if spec else ""
         self.candidates = [(fingerprint(params), params) for params in bounds(campaign)]
         with self.connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            # SQLite requires rollback journals for atomic transactions across attached files.
+            db.execute("PRAGMA main.journal_mode=DELETE" if self.workers_path else "PRAGMA main.journal_mode=WAL")
             db.executescript(SCHEMA)
+            if self.workers_path:
+                db.execute("PRAGMA workers.journal_mode=DELETE")
+                # Prefix the created objects. Foreign keys and index targets resolve within that schema.
+                db.executescript(re.sub(r"(IF NOT EXISTS )(\w+)", r"\g<1>workers.\2", SCHEMA))
         with self.transaction() as db:
             key = fingerprint(campaign)
             row = db.execute("SELECT value FROM settings WHERE name='campaign'").fetchone()
@@ -63,12 +78,23 @@ class Store:
             db.execute("INSERT OR IGNORE INTO settings VALUES ('campaign', ?)", (key,))
             db.execute("INSERT OR IGNORE INTO settings VALUES ('paused', '1')")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('journal', '0')")
+            for schema in {"main", self.registry}:
+                if "baseline" not in {row["name"] for row in db.execute(f"PRAGMA {schema}.table_info(qualifications)")}:
+                    db.execute(f"ALTER TABLE {schema}.qualifications ADD COLUMN baseline TEXT NOT NULL DEFAULT ''")
+            if self.baseline:
+                db.execute("UPDATE main.qualifications SET baseline=? WHERE baseline=''", (self.baseline,))
+                db.execute(f"INSERT OR IGNORE INTO {self.registry}.qualification_specs VALUES (?,?)",
+                           (self.baseline, encode(spec)))
+            if self.workers_path:
+                self.import_workers(db)
 
     @contextlib.contextmanager
     def connect(self):
         with contextlib.closing(sqlite3.connect(self.path, timeout=15)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            if self.workers_path:
+                db.execute("ATTACH DATABASE ? AS workers", (str(self.workers_path),))
             yield db
 
     @contextlib.contextmanager
@@ -83,37 +109,77 @@ class Store:
                 db.execute("UPDATE settings SET value=? WHERE name=?", (str(int(value)), name))
             return db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()[0] == "1"
 
-    def message(self, db, lease, message):
-        db.execute("INSERT INTO events(at, attempt, message) VALUES (?, ?, ?)",
+    def import_workers(self, db):
+        """Move legacy enrollments and evidence on first opening an existing campaign."""
+        conflicts = db.execute("""SELECT a.id FROM main.devices a JOIN workers.devices b ON a.id=b.id
+                                WHERE a.secret<>'' AND a.secret<>b.secret""").fetchall()
+        if conflicts:
+            raise ValueError("A legacy credential conflicts with the worker registry")
+        db.execute("""INSERT OR IGNORE INTO workers.devices(id,name,secret,enabled,seen,health,slots,streak)
+                      SELECT id,name,secret,enabled,seen,health,slots,streak FROM main.devices WHERE secret<>''""")
+        db.execute("""INSERT OR IGNORE INTO workers.reconnect_requests
+                      SELECT r.device FROM main.reconnect_requests r JOIN workers.devices d ON r.device=d.id
+                      WHERE d.enabled=1""")
+        db.execute("DELETE FROM main.reconnect_requests")
+        for trial in db.execute("""SELECT t.*, q.device, q.baseline FROM main.qualifications q
+                                   JOIN main.trials t ON t.id=q.trial ORDER BY t.id""").fetchall():
+            cursor = db.execute("""INSERT INTO workers.trials(key,params,phase,status,metrics,result)
+                                  VALUES (:key,:params,:phase,:status,:metrics,:result)""", dict(trial))
+            new_id, old_id = cursor.lastrowid, trial["id"]
+            db.execute("INSERT INTO workers.qualifications(trial,device,baseline) VALUES (?,?,?)",
+                       (new_id, trial["device"], trial["baseline"]))
+            db.execute("""INSERT INTO workers.attempts
+                          SELECT id,?,device,status,started,expires,ended,result,slots,threads,
+                                 log_bytes,artifact_bytes,artifact_sha
+                          FROM main.attempts WHERE trial=?""", (new_id, old_id))
+            db.execute("""INSERT INTO workers.chunks SELECT c.* FROM main.chunks c
+                          JOIN main.attempts a ON a.id=c.attempt WHERE a.trial=?""", (old_id,))
+            db.execute("""INSERT INTO workers.events(at,attempt,message)
+                          SELECT e.at,e.attempt,e.message FROM main.events e JOIN main.attempts a ON a.id=e.attempt
+                          WHERE a.trial=?""", (old_id,))
+            for table in ("chunks", "events"):
+                db.execute(f"DELETE FROM main.{table} WHERE attempt IN (SELECT id FROM main.attempts WHERE trial=?)",
+                           (old_id,))
+            db.execute("DELETE FROM main.attempts WHERE trial=?", (old_id,))
+            db.execute("DELETE FROM main.qualifications WHERE trial=?", (old_id,))
+            db.execute("DELETE FROM main.trials WHERE id=?", (old_id,))
+        db.execute("""UPDATE main.devices SET secret='',seen=NULL,health=NULL WHERE secret<>''""")
+
+    def message(self, db, lease, message, schema):
+        db.execute(f"INSERT INTO {schema}.events(at, attempt, message) VALUES (?, ?, ?)",
                    (self.clock(), lease, message))
 
     def enroll(self, name):
         device, token = secrets.token_hex(8), secrets.token_urlsafe(32)
         with self.transaction() as db:
-            db.execute("INSERT INTO devices(id,name,secret) VALUES (?,?,?)",
+            db.execute(f"INSERT INTO {self.registry}.devices(id,name,secret) VALUES (?,?,?)",
                        (device, name.strip(), fingerprint(token)))
         return device, token
 
     def authenticate(self, device, token, enabled=True):
         with self.connect() as db:
-            row = db.execute("SELECT secret,enabled FROM devices WHERE id=?", (device,)).fetchone()
+            row = db.execute(f"SELECT secret,enabled FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
         return bool(row and (row["enabled"] or not enabled) and
                     secrets.compare_digest(row["secret"], fingerprint(token)))
 
     def latest_qualification(self, db, device):
-        return db.execute("""SELECT t.* FROM qualifications q JOIN trials t ON t.id=q.trial
-                            WHERE q.device=? ORDER BY q.trial DESC LIMIT 1""", (device,)).fetchone()
+        schema = self.registry
+        return db.execute(f"""SELECT t.* FROM {schema}.qualifications q JOIN {schema}.trials t ON t.id=q.trial
+                             WHERE q.device=? AND q.baseline=? ORDER BY q.trial DESC LIMIT 1""",
+                          (device, self.baseline)).fetchone()
 
     def request_reconnect(self, device):
         with self.transaction() as db:
-            if not db.execute("SELECT 1 FROM devices WHERE id=? AND enabled=1", (device,)).fetchone():
+            if not db.execute(f"SELECT 1 FROM {self.registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
                 raise ValueError("Select an enrolled device")
-            db.execute("INSERT OR IGNORE INTO reconnect_requests VALUES (?)", (device,))
+            db.execute(f"INSERT OR IGNORE INTO {self.registry}.reconnect_requests VALUES (?)", (device,))
+            if self.workers_path:
+                db.execute("UPDATE main.devices SET enabled=1 WHERE id=?", (device,))
 
     def reconnect_requested(self, device):
         with self.connect() as db:
-            row = db.execute("""SELECT d.enabled, r.device AS pending FROM devices d
-                                LEFT JOIN reconnect_requests r ON r.device=d.id
+            row = db.execute(f"""SELECT d.enabled, r.device AS pending FROM {self.registry}.devices d
+                                LEFT JOIN {self.registry}.reconnect_requests r ON r.device=d.id
                                 WHERE d.id=?""", (device,)).fetchone()
         return bool(row and (not row["enabled"] or row["pending"]))
 
@@ -121,66 +187,89 @@ class Store:
         spec = self.campaign.get("qualification")
         if not spec:
             raise ValueError("This campaign has no worker qualification test")
+        schema = self.registry
         with self.transaction() as db:
             self.expire(db)
-            if not db.execute("SELECT 1 FROM devices WHERE id=? AND enabled=1", (device,)).fetchone():
+            if not db.execute(f"SELECT 1 FROM {schema}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
                 raise ValueError("Select an enrolled device")
             previous = self.latest_qualification(db, device)
             if previous and previous["status"] in {"queued", "running"}:
                 raise ValueError("This device already has a qualification queued or running")
-            cursor = db.execute("INSERT INTO trials(key,params,phase,status) VALUES (?,?,'qualify','queued')",
+            cursor = db.execute(f"INSERT INTO {schema}.trials(key,params,phase,status) VALUES (?,?,'qualify','queued')",
                                 ("qualification:" + secrets.token_hex(16), encode(spec["params"])))
             trial = cursor.lastrowid
-            db.execute("INSERT INTO qualifications(trial,device) VALUES (?,?)", (trial, device))
-            return trial
+            db.execute(f"INSERT INTO {schema}.qualifications(trial,device,baseline) VALUES (?,?,?)",
+                       (trial, device, self.baseline))
+            return self.trial_id(schema, trial)
 
-    def close_attempt(self, db, attempt, status, result, retry=False):
+    def trial_id(self, schema, trial):
+        return f"Q-{trial}" if schema == "workers" else trial
+
+    def attempt_schema(self, db, lease):
+        if self.workers_path and db.execute("SELECT 1 FROM workers.attempts WHERE id=?", (lease,)).fetchone():
+            return "workers"
+        return "main"
+
+    def active_attempts(self, db, device=None, expires=None):
+        for schema in dict.fromkeys(("main", self.registry)):
+            if device is not None:
+                rows = db.execute(f"SELECT * FROM {schema}.attempts WHERE status='running' AND device=?",
+                                  (device,)).fetchall()
+            else:
+                rows = db.execute(f"SELECT * FROM {schema}.attempts WHERE status='running' AND expires<=?",
+                                  (expires,)).fetchall()
+            for row in rows:
+                yield schema, row
+
+    def close_attempt(self, db, schema, attempt, status, result, retry=False):
         trial, lease = attempt["trial"], attempt["id"]
-        db.execute("UPDATE attempts SET status=?, ended=?, result=? WHERE id=?",
+        db.execute(f"UPDATE {schema}.attempts SET status=?, ended=?, result=? WHERE id=?",
                    (status, self.clock(), encode(result), lease))
-        count = db.execute("SELECT count(*) FROM attempts WHERE trial=?", (trial,)).fetchone()[0]
-        is_qualification = db.execute("SELECT 1 FROM qualifications WHERE trial=?", (trial,)).fetchone()
+        count = db.execute(f"SELECT count(*) FROM {schema}.attempts WHERE trial=?", (trial,)).fetchone()[0]
+        is_qualification = db.execute(f"SELECT 1 FROM {schema}.qualifications WHERE trial=?", (trial,)).fetchone()
         trial_status = "queued" if retry and not is_qualification and count < self.campaign.get("attempts", 4) else "failed"
-        db.execute("UPDATE trials SET status=?, result=? WHERE id=?", (trial_status, encode(result), trial))
-        self.message(db, lease, status)
+        db.execute(f"UPDATE {schema}.trials SET status=?, result=? WHERE id=?", (trial_status, encode(result), trial))
+        self.message(db, lease, status, schema)
 
     def expire(self, db):
-        for row in db.execute("SELECT * FROM attempts WHERE status='running' AND expires <= ?",
-                              (self.clock(),)).fetchall():
-            self.close_attempt(db, row, "expired", {"reason": "lease expired"}, retry=True)
+        for schema, row in self.active_attempts(db, expires=self.clock()):
+            self.close_attempt(db, schema, row, "expired", {"reason": "lease expired"}, retry=True)
 
     def remove(self, device):
         with self.transaction() as db:
-            db.execute("UPDATE devices SET enabled=0 WHERE id=?", (device,))
-            db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
-            db.execute("""UPDATE trials SET status='failed',result=? WHERE status='queued' AND id IN
-                          (SELECT trial FROM qualifications WHERE device=?)""",
-                       (encode({"reason": "device removed"}), device))
-            for row in db.execute("SELECT * FROM attempts WHERE device=? AND status='running'",
-                                  (device,)).fetchall():
-                self.close_attempt(db, row, "revoked", {"reason": "device removed"}, retry=True)
+            self.disable(db, device, "device removed")
+
+    def disable(self, db, device, reason):
+        schema = self.registry
+        db.execute(f"UPDATE {schema}.devices SET enabled=0 WHERE id=?", (device,))
+        db.execute(f"DELETE FROM {schema}.reconnect_requests WHERE device=?", (device,))
+        db.execute(f"""UPDATE {schema}.trials SET status='failed',result=? WHERE status='queued' AND id IN
+                       (SELECT trial FROM {schema}.qualifications WHERE device=?)""",
+                   (encode({"reason": reason}), device))
+        for storage, row in self.active_attempts(db, device=device):
+            self.close_attempt(db, storage, row, "revoked", {"reason": reason}, retry=True)
 
     def poll(self, device, health, leases):
         now = self.clock()
+        registry = self.registry
         with self.transaction() as db:
             self.expire(db)
-            row = db.execute("SELECT * FROM devices WHERE id=? AND enabled=1", (device,)).fetchone()
+            row = db.execute(f"SELECT * FROM {registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone()
             if not row:
                 return {"cancel": leases, "offer": None, "revoked": True}
-            db.execute("UPDATE devices SET seen=?, health=? WHERE id=?", (now, encode(health), device))
-            db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
-            active = db.execute("SELECT * FROM attempts WHERE device=? AND status='running'",
-                                (device,)).fetchall()
-            active_ids = {item["id"] for item in active}
-            for lease in active_ids.intersection(leases):
-                db.execute("UPDATE attempts SET expires=? WHERE id=?", (now + self.lease_seconds, lease))
-            cancel = sorted(set(leases) - active_ids)
+            db.execute(f"UPDATE {registry}.devices SET seen=?, health=? WHERE id=?", (now, encode(health), device))
+            db.execute(f"DELETE FROM {registry}.reconnect_requests WHERE device=?", (device,))
+            active = {item["id"]: schema for schema, item in self.active_attempts(db, device=device)}
+            for lease in active.keys() & set(leases):
+                db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
+                           (now + self.lease_seconds, lease))
+            cancel = sorted(set(leases) - active.keys())
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
             spec = self.campaign.get("qualification")
             qualification = self.latest_qualification(db, device) if spec else None
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
-            if (cancel or len(active) >= slots or
+            if (cancel or "workers" in active.values() or len(active) >= slots or
                 self.campaign["adapter"] not in health.get("adapters", []) or
                 health.get("memory_free_mb", 0) < self.campaign["memory_mb"] or
                 health.get("disk_free_mb", 0) < self.campaign["disk_mb"] or
@@ -195,6 +284,9 @@ class Store:
             if spec and (not qualification or qualification["status"] != "passed"):
                 return reply
             if db.execute("SELECT value FROM settings WHERE name='paused'").fetchone()[0] == "1":
+                return reply
+            if self.workers_path and db.execute("SELECT 1 FROM main.devices WHERE id=? AND enabled=0",
+                                                (device,)).fetchone():
                 return reply
             deadline = self.campaign.get("deadline_epoch", float("inf"))
             trials = self.read_trials(db, include_qualifications=False)
@@ -220,13 +312,18 @@ class Store:
 
     def assign(self, db, device, trial, slots, threads, now):
         lease = secrets.token_hex(16)
-        db.execute("""INSERT INTO attempts(id,trial,device,status,started,expires,slots,threads)
+        qualify = trial["phase"] == "qualify"
+        schema = self.registry if qualify else "main"
+        if self.workers_path and not qualify:
+            db.execute("""INSERT OR IGNORE INTO main.devices(id,name,secret)
+                          SELECT id,name,'' FROM workers.devices WHERE id=?""", (device,))
+        db.execute(f"""INSERT INTO {schema}.attempts(id,trial,device,status,started,expires,slots,threads)
                       VALUES (?,?,?,'running',?,?,?,?)""",
                    (lease, trial["id"], device, now, now + self.lease_seconds, slots, threads))
-        db.execute("UPDATE trials SET status='running' WHERE id=?", (trial["id"],))
+        db.execute(f"UPDATE {schema}.trials SET status='running' WHERE id=?", (trial["id"],))
         offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads,
                      timeout=self.duration(trial["phase"]))
-        if trial["phase"] == "qualify":
+        if qualify:
             offer.update(phase="verify", qualification=True, settings=self.campaign["qualification"]["settings"])
         elif "settings" in self.campaign:
             offer["settings"] = self.campaign["settings"]
@@ -235,8 +332,8 @@ class Store:
     def duration(self, phase):
         return self.campaign["seconds"] if phase == "screen" else self.campaign["verify_seconds"]
 
-    def check_qualification(self, result):
-        spec = self.campaign["qualification"]
+    def check_qualification(self, result, spec=None):
+        spec = spec if spec is not None else self.campaign["qualification"]
         metrics = result.get("metrics", {})
         errors = []
         comparisons = {}
@@ -258,29 +355,39 @@ class Store:
         if kind not in ("log", "artifact") or offset < 0 or len(data) > 1024 * 1024:
             raise ValueError("Invalid evidence chunk")
         column = "log_bytes" if kind == "log" else "artifact_bytes"
-        cap = self.campaign.get("artifact_limit_mb", 512) * 1024**2 if kind == "artifact" else 64 * 1024**2
         with self.transaction() as db:
             self.expire(db)
-            row = db.execute("SELECT * FROM attempts WHERE id=? AND device=?", (lease, device)).fetchone()
+            schema = self.attempt_schema(db, lease)
+            row = db.execute(f"SELECT * FROM {schema}.attempts WHERE id=? AND device=?", (lease, device)).fetchone()
             if not row:
                 return {"offset": 0, "closed": True}
+            artifact_cap = 512 if schema == "workers" else self.campaign.get("artifact_limit_mb", 512)
+            cap = (artifact_cap if kind == "artifact" else 64) * 1024**2
             expected = row[column]
             closed = kind == "artifact" and row["status"] != "running"
             if closed or offset != expected or not data or offset + len(data) > cap:
                 return {"offset": expected, "closed": closed or offset + len(data) > cap}
-            db.execute("INSERT INTO chunks VALUES (?,?,?,?)", (lease, kind, offset, data))
-            db.execute(f"UPDATE attempts SET {column}=? WHERE id=?", (offset + len(data), lease))
+            db.execute(f"INSERT INTO {schema}.chunks VALUES (?,?,?,?)", (lease, kind, offset, data))
+            db.execute(f"UPDATE {schema}.attempts SET {column}=? WHERE id=?", (offset + len(data), lease))
             return {"offset": offset + len(data), "closed": False}
 
     def finish(self, device, lease, result):
         with self.transaction() as db:
             self.expire(db)
-            row = db.execute("""SELECT a.*, t.phase FROM attempts a JOIN trials t ON a.trial=t.id
-                                WHERE a.id=? AND a.device=?""", (lease, device)).fetchone()
+            schema = self.attempt_schema(db, lease)
+            row = db.execute(f"""SELECT a.*, t.phase, s.spec FROM {schema}.attempts a
+                                 JOIN {schema}.trials t ON a.trial=t.id
+                                 LEFT JOIN {schema}.qualifications q ON q.trial=t.id
+                                 LEFT JOIN {schema}.qualification_specs s ON s.id=q.baseline
+                                 WHERE a.id=? AND a.device=?""", (lease, device)).fetchone()
             if not row:
                 return {"accepted": False}
+            if row["status"] == "running" and not db.execute(
+                    f"SELECT 1 FROM {self.registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
+                self.close_attempt(db, schema, row, "revoked", {"reason": "device removed"}, retry=True)
+                return {"accepted": False}
             if row["status"] in ("expired", "revoked"):
-                self.message(db, lease, "Late outcome: " + encode(result)[:8000])
+                self.message(db, lease, "Late outcome: " + encode(result)[:8000], schema)
                 return {"accepted": False}
             if row["status"] != "running":
                 return {"accepted": True, "status": row["status"]}
@@ -297,14 +404,17 @@ class Store:
                         raise ValueError("Verification evidence is missing")
                     if verify and (qualification or self.campaign.get("require_artifact")):
                         digest = hashlib.sha256()
-                        for part in db.execute("""SELECT data FROM chunks WHERE attempt=? AND
+                        for part in db.execute(f"""SELECT data FROM {schema}.chunks WHERE attempt=? AND
                                                   kind='artifact' ORDER BY offset""", (lease,)):
                             digest.update(part[0])
                         if not row["artifact_bytes"] or digest.hexdigest() != result.get("artifact_sha"):
                             raise ValueError("Verification artifact failed its integrity check")
-                        db.execute("UPDATE attempts SET artifact_sha=? WHERE id=?", (digest.hexdigest(), lease))
+                        db.execute(f"UPDATE {schema}.attempts SET artifact_sha=? WHERE id=?",
+                                   (digest.hexdigest(), lease))
                     if qualification:
-                        comparison = self.check_qualification(result)
+                        if not row["spec"]:
+                            raise ValueError("Qualification specification is unavailable")
+                        comparison = self.check_qualification(result, json.loads(row["spec"]))
                         result = dict(result, comparison=comparison)
                         if not comparison["matched"]:
                             raise ValueError("; ".join(comparison["errors"]))
@@ -312,18 +422,22 @@ class Store:
                     result = dict(result, status="failed", reason=str(exc))
                     status = "failed"
             retry = status in {"oom", "interrupted", "environment"}
-            self.close_attempt(db, row, status, result, retry)
+            self.close_attempt(db, schema, row, status, result, retry)
             if status == "oom":
-                db.execute("UPDATE devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
+                db.execute(f"UPDATE {self.registry}.devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
             if status == "environment" and not qualification:
-                db.execute("UPDATE devices SET enabled=0 WHERE id=?", (device,))
-                db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
-                for other in db.execute("SELECT * FROM attempts WHERE device=? AND status='running'",
-                                        (device,)).fetchall():
-                    self.close_attempt(db, other, "revoked", {"reason": "device preflight failed"}, retry=True)
+                if self.workers_path:
+                    # The new RTL may simply be missing locally. Preserve the worker's global enrollment.
+                    db.execute("UPDATE main.devices SET enabled=0 WHERE id=?", (device,))
+                    for storage, other in self.active_attempts(db, device=device):
+                        if storage == "main":
+                            self.close_attempt(db, storage, other, "revoked",
+                                               {"reason": "campaign preflight failed"}, retry=True)
+                else:
+                    self.disable(db, device, "device preflight failed")
             if status != "passed":
                 return {"accepted": True, "status": status}
-            db.execute("UPDATE trials SET status='passed', metrics=? WHERE id=?",
+            db.execute(f"UPDATE {schema}.trials SET status='passed', metrics=? WHERE id=?",
                        (encode(result["metrics"]), row["trial"]))
             if qualification:
                 return {"accepted": True, "status": status}
@@ -332,43 +446,59 @@ class Store:
             if row["phase"] == "verify" and (current is None or score < current[0]):
                 db.execute("INSERT INTO best_events(attempt,score,recorded) VALUES (?,?,?)",
                            (lease, score, self.clock()))
-            machine = db.execute("SELECT health FROM devices WHERE id=?", (device,)).fetchone()
+            machine = db.execute(f"SELECT health FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
             limit = min(32, json.loads(machine[0] or "{}").get("limit", 1))
-            db.execute("""UPDATE devices SET streak=(streak+1)%3,
+            db.execute(f"""UPDATE {self.registry}.devices SET streak=(streak+1)%3,
                           slots=min(?, slots+CASE WHEN streak=2 THEN 1 ELSE 0 END)
                           WHERE id=?""", (limit, device))
             return {"accepted": True, "status": status}
 
-    def read_trials(self, db, include_qualifications=True):
-        rows = db.execute("SELECT * FROM trials WHERE (? OR phase<>'qualify') ORDER BY id",
+    def read_trials(self, db, include_qualifications=True, schema="main"):
+        rows = db.execute(f"SELECT * FROM {schema}.trials WHERE (? OR phase<>'qualify') ORDER BY id",
                           (include_qualifications,)).fetchall()
-        return [dict(row, params=json.loads(row["params"]),
+        return [dict(row, id=self.trial_id(schema, row["id"]), params=json.loads(row["params"]),
                      metrics=json.loads(row["metrics"] or "{}")) for row in rows]
 
     def snapshot(self):
         with self.transaction() as db:
             self.expire(db)
+            registry = self.registry
             devices = [dict(row, health=json.loads(row["health"] or "{}")) for row in db.execute(
-                """SELECT d.id,d.name,d.enabled,d.seen,d.health,d.slots,
-                          r.device IS NOT NULL AS reconnect_pending
-                   FROM devices d LEFT JOIN reconnect_requests r ON r.device=d.id ORDER BY d.name""")]
+                f"""SELECT d.id,d.name,d.enabled,d.seen,d.health,d.slots,
+                          r.device IS NOT NULL AS reconnect_pending,
+                          COALESCE(local.enabled=0,0) AS campaign_blocked
+                   FROM {registry}.devices d LEFT JOIN {registry}.reconnect_requests r ON r.device=d.id
+                   LEFT JOIN main.devices local ON d.id=local.id
+                   ORDER BY d.name""")]
+            if self.workers_path:
+                devices.extend(dict(row, enabled=False, seen=None, health={}, reconnect_pending=False)
+                               for row in db.execute("""SELECT id,name,slots FROM main.devices WHERE id NOT IN
+                                                       (SELECT id FROM workers.devices) ORDER BY name"""))
             if self.campaign.get("qualification"):
                 for device in devices:
                     row = self.latest_qualification(db, device["id"])
                     device["qualification"] = ({"status": row["status"],
-                                                "trial": row["id"], "result": json.loads(row["result"] or "{}")}
+                                                "trial": self.trial_id(registry, row["id"]),
+                                                "result": json.loads(row["result"] or "{}")}
                                                if row else {"status": "untested"})
-            attempts = [dict(row) for row in db.execute("SELECT * FROM attempts ORDER BY started DESC")]
-            best = db.execute("SELECT * FROM best_events ORDER BY id DESC LIMIT 1").fetchone()
-            return self.read_trials(db), devices, attempts, dict(best) if best else None
+            attempts = []
+            trials = []
+            for schema in dict.fromkeys(("main", registry)):
+                trials.extend(self.read_trials(db, schema=schema))
+                attempts.extend(dict(row, trial=self.trial_id(schema, row["trial"]))
+                                for row in db.execute(f"SELECT * FROM {schema}.attempts"))
+            attempts.sort(key=lambda row: row["started"], reverse=True)
+            best = db.execute("SELECT * FROM main.best_events ORDER BY id DESC LIMIT 1").fetchone()
+            return trials, devices, attempts, dict(best) if best else None
 
     def evidence(self, lease, kind, file, tail_bytes=None):
         with self.connect() as db:
+            schema = self.attempt_schema(db, lease)
             start = 0
             if tail_bytes is not None and kind == "log":
-                size = db.execute("SELECT log_bytes FROM attempts WHERE id=?", (lease,)).fetchone()
+                size = db.execute(f"SELECT log_bytes FROM {schema}.attempts WHERE id=?", (lease,)).fetchone()
                 start = max(0, (size[0] if size else 0) - tail_bytes)
-            for offset, data in db.execute("""SELECT offset,data FROM chunks WHERE attempt=? AND
+            for offset, data in db.execute(f"""SELECT offset,data FROM {schema}.chunks WHERE attempt=? AND
                                      kind=? AND offset+length(data)>? ORDER BY offset""", (lease, kind, start)):
                 file.write(data[max(0, start - offset):])
 
@@ -377,11 +507,20 @@ class Store:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM best_events ORDER BY id")]
 
+    def attempt_events(self, lease):
+        with self.connect() as db:
+            schema = self.attempt_schema(db, lease)
+            return [dict(row) for row in db.execute(
+                f"SELECT at,message FROM {schema}.events WHERE attempt=? ORDER BY id", (lease,))]
+
     def outcome(self, lease):
         with self.connect() as db:
-            row = db.execute("""SELECT a.*, t.phase,t.params,t.metrics FROM attempts a
-                          JOIN trials t ON t.id=a.trial WHERE a.id=?""", (lease,)).fetchone()
+            schema = self.attempt_schema(db, lease)
+            row = db.execute(f"""SELECT a.*, t.phase,t.params,t.metrics,q.baseline FROM {schema}.attempts a
+                           JOIN {schema}.trials t ON t.id=a.trial
+                           LEFT JOIN {schema}.qualifications q ON q.trial=t.id WHERE a.id=?""", (lease,)).fetchone()
             if not row:
                 raise ValueError("Unknown attempt")
-            return dict(row, params=json.loads(row["params"]), metrics=json.loads(row["metrics"] or "{}"),
+            return dict(row, trial=self.trial_id(schema, row["trial"]),
+                        params=json.loads(row["params"]), metrics=json.loads(row["metrics"] or "{}"),
                         result=json.loads(row["result"] or "{}"))

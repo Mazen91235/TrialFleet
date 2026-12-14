@@ -83,8 +83,8 @@ def execute(folder, command):
 
 
 @contextlib.contextmanager
-def locked(root):
-    with (root / "worker.lock").open("a+b") as file:
+def locked(root, filename="worker.lock"):
+    with (root / filename).open("a+b") as file:
         file.seek(0)
         if os.name == "nt":
             import msvcrt
