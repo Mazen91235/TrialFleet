@@ -1,0 +1,34 @@
+{
+  "adapter": "ml-pytorch",
+  "settings": {"dataset": "sklearn-digits", "seed": 0, "epochs": 30, "screen_epochs": 8},
+  "qualification": "worker-test.json",
+  "space": {
+    "lr": {"type": "float", "low": 0.0001, "high": 0.3, "log": true},
+    "hidden": {"type": "int", "low": 16, "high": 512, "log": true},
+    "dropout": {"type": "float", "low": 0.0, "high": 0.5},
+    "weight_decay": {"type": "float", "low": 0.000001, "high": 0.01, "log": true},
+    "optimizer": ["adam", "sgd"],
+    "batch_size": [32, 64, 128, 256]
+  },
+  "seeds": [
+    {"lr": 0.001, "hidden": 128, "dropout": 0.1, "weight_decay": 0.0001, "optimizer": "adam", "batch_size": 64}
+  ],
+  "objectives": {
+    "val_accuracy": {"direction": "max", "scale": 0.05, "weight": 1},
+    "train_seconds": {"direction": "min", "scale": 10, "weight": 0.25}
+  },
+  "constraints": {"val_accuracy": {"min": 0.5}},
+  "policy": "auto",
+  "budget": 40,
+  "attempts": 2,
+  "threads": 2,
+  "gpus": 0,
+  "seconds": 300,
+  "verify_seconds": 600,
+  "memory_mb": 1024,
+  "disk_mb": 512,
+  "screen": false,
+  "require_artifact": true,
+  "artifact_limit_mb": 64,
+  "seed": 7
+}

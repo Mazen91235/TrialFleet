@@ -1,16 +1,16 @@
 ---
 name: adapt-coordinator
-description: Adapt this repository's distributed desktop coordinator to a new experiment, such as physical-design tuning, ML hyperparameter search or another bounded expensive task. Use when defining an evaluator, creating a campaign, integrating worker execution or comparing search policies and worker throughput.
+description: Adapt TrialFleet, this repository's distributed experiment optimizer, to a new workload such as ML/DL hyper-parameter search on CPU or GPU, physical-design (PPA) tuning, simulation sweeps or build-flag tuning. Use when defining an evaluator, writing a campaign, setting up GPU workers, or comparing search policies and worker throughput.
 ---
 
-# Adapt a coordinator campaign
+# Adapt a TrialFleet campaign
 
-Read the “Adapt the project” and “Monitor, resume and finish” sections of [README.md](../../README.md), then inspect [the demo campaign](../../campaigns/mock.json) and [its evaluator](../../evaluate.py).
+Read [the team setup guide](../../site/skills/team-setup.md) for the campaign, worker-test and evaluator contracts. Start from the closest example: [quickstart](../../examples/quickstart/) (pure Python), [ml-pytorch](../../examples/ml-pytorch/) (GPU training with the SDK), or the [VLSI PPA campaigns](../../docs/vlsi-ppa.md). Operator details such as devices, HTTPS, resuming and releases are in [docs/operations.md](../../docs/operations.md).
 
-Ask for the experiment command or entry point, what should improve and in which direction, available tuning variables, correctness checks, compute budget, and where the baseline and inputs live. Infer safe defaults from the project. Reserve enough time for final verification.
+Ask for the experiment command or entry point, what should improve and in which direction, the tuning variables and their sensible ranges, correctness checks, the compute available (CPUs, GPUs, memory per run), the budget, and where the baseline and inputs live. Infer safe defaults from the project, and reserve time for final verification.
 
-1. Write a campaign with a stable adapter name, pinned dataset/code/toolchain identity, a representative finite search domain and units for each objective. Seed a known baseline or sanity check. Separate mutable outputs from source and input data.
-2. Build the smallest local argv adapter. Read the request, run with the offered thread/time limits, write a structured outcome, and make verification evidence and artifacts portable. Confirm metric directions and failure categories. A failed correctness check prevents promotion. An absent dependency is a worker environment problem.
-3. Test scoring against a known tiny fixture, then the real adapter against a small known result, then at least two mock workers including an interrupted or expired attempt. Confirm resume and stale-result handling.
-4. Compare equal-budget search policies and export attempt history, environment settings, targets and Pareto results. For computer vision and ML, keep held-out test data out of trial selection and use it under the agreed final evaluation protocol.
-5. Document worker preflight, resource boundaries, and how to reproduce and verify the exported winner. Start a fresh database for a changed manifest and confirm it is paused before an expensive first dispatch.
+1. **Campaign.** Choose a stable adapter name and pin the code, data and toolchain identity in `settings`. Use choice lists for categorical knobs, and `int`/`float` ranges with `log: true` for scale-like ones. Give every objective a direction, a meaningful `scale` and optionally a `weight`. Add `constraints` for hard limits, `gpus` per trial if needed, and seed a known baseline. Keep `policy: "auto"` (TPE) unless there is a reason not to. Run `python -c "from search import load_campaign; load_campaign('campaign.json')"` to validate the file.
+2. **Evaluator.** For Python projects, wrap the existing entry point with `trialfleet_sdk.run(evaluate)`. Otherwise, write the smallest argv adapter that reads `request.json` and writes `result.json`. Respect `threads`, `timeout` and the assigned `gpu_ids`. Classify failures: a broken correctness check is `failed`, OOM is `oom`, and a missing dependency is `environment`. Make artifacts portable.
+3. **Tests.** Check scoring on a tiny fixture, then run the real evaluator on a known result as a worker test (`exact_metrics`, `relative_metrics`, `metric_bounds`). Then run at least two local workers, including one interrupted or expired attempt. Confirm resume and stale-result handling.
+4. **Search quality.** For a new domain, compare TPE against random over several seeds with `benchmark.py`-style best-so-far curves before trusting a long run. For ML, keep held-out test data out of the objective. Report it as an extra metric and only judge it for the final choice.
+5. **Hand-off.** Document worker preflight, resource limits, and how to reproduce and verify the exported winner. Use a fresh results database whenever the campaign or policy changes. Pause dispatch before an expensive first run.

@@ -1,4 +1,4 @@
-"""PPA coordinator desktop and headless entry points."""
+"""TrialFleet coordinator: desktop and headless entry points."""
 import argparse
 import contextlib
 import csv
@@ -19,7 +19,7 @@ from protocol import server
 from desktop_runtime import hidden_window, worker_command
 from records import export, journal
 from runtime_config import validate_timing
-from search import frontier, load_campaign, vector
+from search import frontier, load_campaign, score, vector
 from store import Store
 from worker import locked
 
@@ -36,6 +36,11 @@ Use a private Codespace with the same pinned Linux tools and a persistent /works
 
 Connection and credentials
 Local or SSH-tunneled workers use http://127.0.0.1:8765. Workers connecting directly across machines use HTTPS. Save the displayed credential on the worker as device.token and restrict access to its owner. Use a separate credential for every worker. The enrolled device appears online after its first successful poll."""
+
+
+def campaign_label(path):
+    path = Path(path)
+    return path.parent.name if path.stem.startswith("campaign") else path.stem
 
 
 def start_service(store, args):
@@ -60,21 +65,30 @@ def desktop(store, args, coordinator, errors):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    from desktop_theme import dark_theme
+    from desktop_theme import dark_theme, stat_card
     from desktop_updates import check_updates, data_outside_installation, watch_updates
 
     window = tk.Tk()
-    window.title("PPA Coordinator")
-    window.geometry("1200x790")
-    window.minsize(850, 620)
+    window.title("TrialFleet Coordinator")
+    window.geometry("1240x820")
+    window.minsize(900, 640)
     style, text_widget, navy, field, ink = dark_theme(window)
-    outer = ttk.Frame(window, padding=18)
+    outer = ttk.Frame(window, padding=(22, 18))
     outer.pack(fill="both", expand=True)
     bar = ttk.Frame(outer)
     bar.pack(fill="x")
-    ttk.Label(bar, text="PPA Coordinator", font=("Segoe UI", 21, "bold"),
-              foreground=ink).pack(side="left")
+    brand = ttk.Frame(bar)
+    brand.pack(side="left")
+    title_row = ttk.Frame(brand)
+    title_row.pack(anchor="w")
+    ttk.Label(title_row, text="◆", style="Brand.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(title_row, text="TrialFleet", style="Title.TLabel").pack(side="left")
+    policy_name = "custom policy" if args.policy else store.campaign.get("policy", "auto").replace("auto", "TPE")
+    ttk.Label(brand, style="Muted.TLabel",
+              text=f"{campaign_label(args.campaign)} · adapter {store.campaign['adapter']} · {policy_name} search · "
+                   f"listening on {args.bind}:{args.port}").pack(anchor="w", pady=(2, 0))
     state = tk.StringVar()
+    kpi = {key: tk.StringVar(value="—") for key in ("best", "trials", "running", "workers")}
     summary = tk.StringVar(value="Waiting for a verified result")
     progress = tk.StringVar()
     status = tk.StringVar()
@@ -92,16 +106,29 @@ def desktop(store, args, coordinator, errors):
 
     def refresh_state():
         paused = store.setting("paused")
-        state.set("Dispatch paused" if paused else "Dispatch enabled")
+        state.set("● PAUSED" if paused else "● DISPATCHING")
+        state_pill.configure(style="Pill.TLabel" if paused else "Live.Pill.TLabel")
         pause.configure(text="Start dispatch" if paused else "Pause dispatch")
 
     pause = ttk.Button(bar, command=toggle, style="Primary.TButton")
     pause.pack(side="right")
-    ttk.Label(bar, textvariable=state, padding=12, style="Muted.TLabel").pack(side="right")
-    best_box = ttk.LabelFrame(outer, text="Best verified result", padding=12)
-    best_box.pack(fill="x", pady=(12, 10))
+    state_pill = ttk.Label(bar, textvariable=state, style="Pill.TLabel")
+    state_pill.pack(side="right", padx=12)
+    cards = ttk.Frame(outer)
+    cards.pack(fill="x", pady=(16, 12))
+    objectives = store.campaign["objectives"]
+    primary = max(objectives, key=lambda name: objectives[name].get("weight", 1)
+                  if isinstance(objectives[name], dict) else 1)
+    for column, (key, label) in enumerate(((("best", f"Best {primary.replace('_', ' ')}")), ("trials", "Trials passed"),
+                                           ("running", "Running now"), ("workers", "Workers online"))):
+        cards.columnconfigure(column, weight=1, uniform="kpi")
+        stat_card(cards, label, kpi[key], accent=key == "best").grid(
+            row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 10, 0))
+    best_box = ttk.Frame(outer, style="Card.TFrame", padding=(16, 12))
+    best_box.pack(fill="x", pady=(0, 10))
+    ttk.Label(best_box, text="BEST VERIFIED RESULT", style="Eyebrow.Panel.TLabel").pack(anchor="w")
     ttk.Label(best_box, textvariable=summary, font=("Segoe UI", 12, "bold"), style="Panel.TLabel",
-              wraplength=950).pack(anchor="w")
+              wraplength=1100).pack(anchor="w", pady=(4, 0))
     ttk.Label(best_box, textvariable=progress, style="Muted.Panel.TLabel").pack(anchor="w", pady=(6, 0))
     options = ttk.Frame(best_box, style="Panel.TFrame")
     options.pack(fill="x", pady=(8, 0))
@@ -240,7 +267,7 @@ def desktop(store, args, coordinator, errors):
             rows = [store.outcome(lease) for lease, row in model["attempts"].items()
                     if row["device"] == device]
             verified = [row for row in rows if row["status"] == "passed" and row["phase"] == "verify"]
-            top = min(verified, key=lambda row: sum(vector(store.campaign, row["metrics"])), default=None)
+            top = min(verified, key=lambda row: score(store.campaign, row["metrics"]), default=None)
             return json.dumps({"device": machine, "best_verified": top, "attempt_history": rows}, indent=2)
 
         detail("Device details", content)
@@ -467,9 +494,16 @@ def desktop(store, args, coordinator, errors):
         vectors = [vector(store.campaign, model["trials"][row["trial"]]["metrics"]) for row in verified]
         sync(pareto_view, {lease: (rows[lease][0], rows[lease][2], rows[lease][5], rows[lease][6])
                            for index in frontier(vectors) for lease in (verified[index]["id"],)})
+        online_count = sum(bool(row["enabled"] and row["seen"] and now - row["seen"] < store.offline_seconds)
+                           for row in machines)
+        kpi["trials"].set(f"{counts['passed']} / {budget}")
+        kpi["running"].set(str(running))
+        kpi["workers"].set(f"{online_count} / {sum(bool(row['enabled']) for row in machines)}")
         if best:
             top = rows[best["attempt"]]
-            summary.set(f"Trial {top[0]} • {top[5]} • {top[2]} • relative score {best['score']:.5f}")
+            metrics = model["trials"][model["attempts"][best["attempt"]]["trial"]]["metrics"]
+            kpi["best"].set(f"{metrics[primary]:.4g}" if primary in metrics else f"{best['score']:.4g}")
+            summary.set(f"Trial {top[0]}  ·  {top[5]}  ·  on {top[2]}")
         for messages in (errors, notifications):
             while not messages.empty():
                 set_status(messages.get_nowait())

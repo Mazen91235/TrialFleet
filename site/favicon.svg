@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tf-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#13233f"/><stop offset="1" stop-color="#0a1120"/></linearGradient>
+    <linearGradient id="tf-ink" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#38bdf8"/></linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#tf-bg)"/>
+  <rect x=".75" y=".75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="#2a3c5e" stroke-width="1.5"/>
+  <g stroke="url(#tf-ink)" stroke-width="3.2" stroke-linecap="round" fill="none" opacity=".9">
+    <path d="M17 45 32 20M32 45 32 20M47 45 32 20"/>
+  </g>
+  <circle cx="17" cy="46" r="5" fill="#0a1120" stroke="#5eead4" stroke-width="3"/>
+  <circle cx="32" cy="46" r="5" fill="#0a1120" stroke="#5eead4" stroke-width="3"/>
+  <circle cx="47" cy="46" r="5" fill="#0a1120" stroke="#38bdf8" stroke-width="3"/>
+  <path d="M32 9 41 20 32 31 23 20Z" fill="url(#tf-ink)"/>
+</svg>

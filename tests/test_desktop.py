@@ -83,7 +83,7 @@ class DesktopTests(unittest.TestCase):
                     "mode": "Mock", "slots": "1", "threads": "2", "ca": "", "repo": "", "state": "",
                     "credential": str(credential), "endpoint": f"http://127.0.0.1:{http.server_port}",
                 }
-                engine = os.environ.get("PPA_TEST_WORKER_ENGINE")
+                engine = os.environ.get("TRIALFLEET_TEST_WORKER_ENGINE")
                 command = [str(Path(engine).resolve()), "worker"] if engine else worker_app.worker_command()
                 with patch("worker_app.worker_command", return_value=command):
                     process, root, service_log, key = launch_worker(settings, folder, "fixture")

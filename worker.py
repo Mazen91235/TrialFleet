@@ -109,7 +109,7 @@ def locked(root, filename="worker.lock"):
 
 class Worker:
     def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF,
-                 status_file=None, stop_file=None):
+                 status_file=None, stop_file=None, gpu_ids=None):
         self.client = client
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -127,6 +127,8 @@ class Worker:
         self.health = {}
         self.timing = None
         self.timing_path = self.root / "connection-policy.json"
+        self.gpu_ids = gpu_ids
+        self.gpu_jobs = {}
 
     def apply_timing(self, settings, persist=True):
         timing = validate_timing(settings)
@@ -144,17 +146,34 @@ class Worker:
 
     def sample_health(self, pids):
         self.health = self.sampler.sample(self.root, pids, list(self.commands), self.limit, self.threads)
+        self.health["gpu_slots_free"] = len(self.free_gpus())
         return self.health
+
+    def free_gpus(self):
+        detected = range(len(self.health.get("gpus") or []))
+        usable = self.gpu_ids if self.gpu_ids is not None else list(detected)
+        taken = {index for indices in self.gpu_jobs.values() for index in indices}
+        return [index for index in usable if index not in taken]
 
     def launch(self, offer):
         lease = offer["lease"]
+        wanted = offer.get("gpus", 0)
+        gpus = self.free_gpus()[:wanted]
+        if len(gpus) < wanted:
+            raise RuntimeError(f"Trial needs {wanted} GPU(s) but {len(gpus)} are free")
+        env = None
+        if wanted:
+            # Each trial only sees its own devices, so parallel GPU trials never share one.
+            visible = ",".join(map(str, gpus))
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible, HIP_VISIBLE_DEVICES=visible,
+                       TRIALFLEET_GPUS=visible)
         folder = self.root / lease
         folder.mkdir(exist_ok=False)
-        write(folder / "request.json", offer)
+        write(folder / "request.json", dict(offer, gpu_ids=gpus))
         wrapper = [sys.executable, "worker", "_exec"] if FROZEN else [sys.executable, str(ROOT / "worker.py"), "_exec"]
         with (folder / "output.log").open("ab", buffering=0) as log:
             process = subprocess.Popen([*wrapper, str(folder), *self.commands[offer["adapter"]]], cwd=folder, stdout=log,
-                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
                                        start_new_session=os.name != "nt",
                                        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP |
                                                       subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
@@ -164,9 +183,11 @@ class Worker:
             raise RuntimeError("Could not identify evaluator process")
         write(folder / "process.json", identity)
         self.jobs[lease] = (process, identity, time.monotonic() + offer["timeout"])
+        self.gpu_jobs[lease] = gpus
 
     def interrupt(self, lease, status, reason):
         process, identity, _ = self.jobs.pop(lease)
+        self.gpu_jobs.pop(lease, None)
         kill(identity)
         process.wait(timeout=10)
         folder = self.root / lease
@@ -244,6 +265,7 @@ class Worker:
             folder = self.root / lease
             if code is not None:
                 del self.jobs[lease]
+                self.gpu_jobs.pop(lease, None)
                 if not (folder / "result.json").exists():
                     write(folder / "result.json", {"status": "interrupted",
                           "reason": f"Evaluator exited {code} without a result"})
@@ -343,15 +365,22 @@ def main(argv=None):
     parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--gpus", help="Comma-separated GPU indices this worker may use, such as 0,1. "
+                                       "Default: every detected NVIDIA GPU")
     args = parser.parse_args(argv)
     if args.slots < 1 or args.threads < 1 or bool(args.adapter_command) != bool(args.adapter_name):
         parser.error("Provide positive threads/slots and both custom adapter arguments together")
+    try:
+        gpu_ids = None if args.gpus is None else [int(item) for item in args.gpus.split(",") if item.strip()]
+    except ValueError:
+        parser.error("--gpus takes comma-separated GPU indices, such as 0,1")
     command = args.adapter_command or ([sys.executable, "evaluate", args.adapter] if FROZEN
                                        else [sys.executable, str(ROOT / "evaluate.py"), args.adapter])
     worker = Worker(Client(args.endpoint, args.credential_file.read_text().strip(), args.ca,
                            args.windows_python, args.windows_relay),
                     args.state, {args.adapter_name or args.adapter: command},
-                    limit=args.slots, threads=args.threads, status_file=args.status_file, stop_file=args.stop_file)
+                    limit=args.slots, threads=args.threads, status_file=args.status_file, stop_file=args.stop_file,
+                    gpu_ids=gpu_ids)
     signal.signal(signal.SIGTERM, lambda *_: worker.stop.set())
     try:
         worker.run()

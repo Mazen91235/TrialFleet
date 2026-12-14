@@ -3,53 +3,284 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Download the PPA Coordinator and Worker desktop apps.">
-  <title>PPA Coordinator</title>
+  <title>TrialFleet · Distributed experiment optimizer for every spare CPU and GPU</title>
+  <meta name="description" content="TrialFleet turns your team's laptops, workstations and GPU boxes into one search. Run ML training, chip-design flows or any scored experiment on every machine, with Bayesian search, worker tests and verified results.">
+  <meta name="theme-color" content="#070d19">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TrialFleet">
+  <meta property="og:title" content="TrialFleet · Turn every spare machine into one optimizer">
+  <meta property="og:description" content="Distributed, fault-tolerant experiment search for ML, chip design and any scored run. Windows and Linux apps, GPU-aware workers, TPE search.">
+  <meta property="og:image" content="og-image.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="TrialFleet coordinator dashboard showing live trials across a fleet of workers">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="TrialFleet · Turn every spare machine into one optimizer">
+  <meta name="twitter:description" content="Distributed, fault-tolerant experiment search for ML, chip design and any scored run.">
+  <meta name="twitter:image" content="og-image.jpg">
   <link rel="stylesheet" href="style.css">
-  <script defer src="release-data.js"></script>
-  <script defer src="downloads.js"></script>
+  <script defer src="site.js"></script>
 </head>
 <body data-page="home">
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="glow" aria-hidden="true"></div>
   <header class="site-header">
     <nav class="shell" aria-label="Main navigation">
-      <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">◫</span>PPA Coordinator</a>
-      <div class="nav-links"><a href="skills.html">Team setup</a><a href="downloads.html">All downloads <span aria-hidden="true">↗</span></a></div>
+      <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="30" height="30">TrialFleet</a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="nav-links">Menu</button>
+      <div class="nav-links" id="nav-links">
+        <a href="#how">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#use-cases">Use cases</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="docs.html">Docs</a>
+        <a href="https://github.com/Mazen91235/TrialFleet">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="downloads.html">Download</a>
+      </div>
     </nav>
   </header>
-  <main class="shell">
+
+  <main id="main">
     <section class="hero">
-      <div class="hero-copy">
-        <h1>Run PPA trials across your team’s machines.</h1>
-        <p>Open a campaign on the coordinator. Connect the workers you trust. Compare verified results as trials finish.</p>
-        <a class="text-link" href="#setup">How the apps work together <span aria-hidden="true">↓</span></a>
-      </div>
-      <section class="recommendations" aria-labelledby="suggested-title">
-        <div class="recommendations-head">
-          <h2 id="suggested-title">Downloads</h2>
-          <p id="platform" aria-live="polite">Checking available builds…</p>
+      <div class="grid-bg" aria-hidden="true"></div>
+      <div class="shell">
+        <span class="eyebrow"><span class="dot"></span>Open-source · Windows &amp; Linux · CPU and GPU</span>
+        <h1>Turn every spare machine into <span class="gradient-text">one optimizer.</span></h1>
+        <p class="lead">TrialFleet runs your experiments on every laptop, workstation and GPU box your team owns, and steers each new run toward the best score with Bayesian search. It works for ML training, chip-design flows, simulations, compiler flags, or anything else you can score.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" id="hero-download" href="downloads.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 21h16"/></svg>
+            <span>Download the apps</span>
+          </a>
+          <a class="btn btn-ghost" href="docs.html">Read the 5-minute guide</a>
         </div>
-        <div id="suggested" class="recommended-list"></div>
-        <a class="all-link" href="downloads.html">View packages for every platform <span aria-hidden="true">→</span></a>
-      </section>
+        <p class="hero-note" id="hero-platform">Free desktop apps for Windows and Linux</p>
+
+        <div class="showcase reveal">
+          <div class="window">
+            <div class="window-bar" aria-hidden="true"><span></span><span></span><span></span><em>TrialFleet Coordinator: PyTorch hyper-parameter search on 2 workers</em></div>
+            <img src="assets/coordinator.png" width="1240" height="820" alt="TrialFleet coordinator showing best score, trials passed, running trials and online workers above a live list of trials">
+          </div>
+          <div class="float-card one" aria-hidden="true">
+            <div class="row"><span class="live"></span><b>gpu-laptop · new best</b></div>
+            <small>Trial 39 · lr 0.0032 · hidden 128 · adam</small>
+            <div class="bar"><i style="width:72%"></i></div>
+          </div>
+          <div class="float-card two" aria-hidden="true">
+            <div class="row"><b>New best verified</b><span class="pill ok">val acc 0.981</span></div>
+            <small>Up from 0.975 at the baseline seed</small>
+          </div>
+        </div>
+
+        <div class="stats reveal" role="list">
+          <div class="stat" role="listitem"><strong id="stat-speedup">5.6×</strong><span>faster with 8 workers</span></div>
+          <div class="stat" role="listitem"><strong id="stat-search">17–64×</strong><span>lower regret than random search</span></div>
+          <div class="stat" role="listitem"><strong>0</strong><span>trials lost when a worker goes offline</span></div>
+          <div class="stat" role="listitem"><strong>1 file</strong><span>to plug in any evaluator</span></div>
+        </div>
+      </div>
     </section>
-    <section class="workflow" id="setup" aria-labelledby="setup-title">
-      <h2 id="setup-title">From campaign to results</h2>
-      <div class="workflow-grid">
-        <article>
-          <h3>Open a campaign</h3>
-          <p>Choose a campaign JSON and a local results database. Your worker registry carries over when you switch campaigns.</p>
+
+    <section class="section shell" id="how">
+      <div class="section-head center reveal">
+        <span class="kicker">How it works</span>
+        <h2>One coordinator. Any number of workers. Zero babysitting.</h2>
+        <p>Describe what to tune and how to score it. TrialFleet does the scheduling, retries, verification and bookkeeping.</p>
+      </div>
+      <div class="steps">
+        <article class="step reveal"><h3>Describe the search</h3><p>A campaign JSON lists the knobs (choices, integer and float ranges, log scales), the metrics to minimise or maximise, constraints and a budget.</p></article>
+        <article class="step reveal"><h3>Plug in your evaluator</h3><p>Any command that reads <code>request.json</code> and writes <code>result.json</code>. The Python SDK makes it a single <code>evaluate(trial)</code> function.</p></article>
+        <article class="step reveal"><h3>Add machines</h3><p>Each worker gets its own credential, runs a known-good test case, then pulls trials over HTTPS. It finds its GPUs and memory and fills its slots.</p></article>
+        <article class="step reveal"><h3>Get a verified winner</h3><p>Promising results are re-run on a second machine before they count. You can export the best run with its artifacts, logs and checksums.</p></article>
+      </div>
+      <div class="diagram reveal">
+        <svg viewBox="0 0 1100 250" role="img" aria-labelledby="arch-title" style="width:100%;height:auto">
+          <title id="arch-title">Architecture: the coordinator proposes trials with a Bayesian model and leases them to workers, which run the evaluator and return metrics and artifacts.</title>
+          <defs>
+            <linearGradient id="ln" x1="0" x2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#38bdf8"/></linearGradient>
+            <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#5eead4"/></marker>
+          </defs>
+          <g font-family="Segoe UI, Inter, sans-serif">
+            <rect x="20" y="70" width="210" height="110" rx="14" fill="#0f192b" stroke="#2a3c5e"/>
+            <text x="40" y="103" fill="#8ea0bb" font-size="12" font-weight="700" letter-spacing="1.5">CAMPAIGN</text>
+            <text x="40" y="130" fill="#e6edf7" font-size="15">search space</text>
+            <text x="40" y="151" fill="#e6edf7" font-size="15">objectives · budget</text>
+            <text x="40" y="170" fill="#64748b" font-size="12">campaign.json</text>
+
+            <rect x="300" y="40" width="330" height="170" rx="16" fill="#0f192b" stroke="#5eead4" stroke-opacity=".6"/>
+            <text x="322" y="73" fill="#5eead4" font-size="12" font-weight="700" letter-spacing="1.5">COORDINATOR</text>
+            <rect x="322" y="88" width="138" height="48" rx="10" fill="#13203a"/><text x="336" y="117" fill="#e6edf7" font-size="14">TPE proposer</text>
+            <rect x="472" y="88" width="138" height="48" rx="10" fill="#13203a"/><text x="486" y="117" fill="#e6edf7" font-size="14">Lease scheduler</text>
+            <rect x="322" y="146" width="138" height="48" rx="10" fill="#13203a"/><text x="336" y="175" fill="#e6edf7" font-size="14">SQLite journal</text>
+            <rect x="472" y="146" width="138" height="48" rx="10" fill="#13203a"/><text x="486" y="175" fill="#e6edf7" font-size="14">Verify &amp; export</text>
+
+            <path d="M232 125H296" stroke="#5eead4" stroke-width="2.5" marker-end="url(#ar)"/>
+            <path d="M632 95C700 95 700 60 764 60" stroke="url(#ln)" stroke-width="2.5" fill="none" marker-end="url(#ar)"/>
+            <path d="M632 125H764" stroke="#4fd6dc" stroke-width="2.5" marker-end="url(#ar)"/>
+            <path d="M632 155C700 155 700 190 764 190" stroke="url(#ln)" stroke-width="2.5" fill="none" marker-end="url(#ar)"/>
+            <text x="652" y="116" fill="#64748b" font-size="11">HTTPS leases</text>
+
+            <g>
+              <rect x="768" y="34" width="312" height="52" rx="12" fill="#0f192b" stroke="#2a3c5e"/>
+              <circle cx="792" cy="60" r="5" fill="#5eead4"/><text x="808" y="65" fill="#e6edf7" font-size="14">Windows laptop · RTX GPU · 2 slots</text>
+              <rect x="768" y="99" width="312" height="52" rx="12" fill="#0f192b" stroke="#2a3c5e"/>
+              <circle cx="792" cy="125" r="5" fill="#5eead4"/><text x="808" y="130" fill="#e6edf7" font-size="14">Linux workstation · 32 cores · 6 slots</text>
+              <rect x="768" y="164" width="312" height="52" rx="12" fill="#0f192b" stroke="#2a3c5e"/>
+              <circle cx="792" cy="190" r="5" fill="#fbbf24"/><text x="808" y="195" fill="#e6edf7" font-size="14">WSL2 box · worker test running</text>
+            </g>
+            <text x="1080" y="240" fill="#64748b" font-size="12" text-anchor="end">Workers run your evaluator and send back metrics, logs and artifacts</text>
+          </g>
+        </svg>
+      </div>
+    </section>
+
+    <section class="section shell" id="features">
+      <div class="section-head reveal">
+        <span class="kicker">Features</span>
+        <h2>Built for runs that are slow, flaky and expensive.</h2>
+        <p>Experiments take minutes to hours, machines sleep, GPUs run out of memory, and a lucky result can be noise. TrialFleet is designed around all of that.</p>
+      </div>
+      <div class="features">
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg></div>
+          <h3>Bayesian search that learns</h3>
+          <p>A TPE model with adaptive kernels, a trust region around the best result, and space-filling startup. It handles choices, integer and float ranges, log scales and spaces too big to list.</p>
         </article>
-        <article>
-          <h3>Qualify workers</h3>
-          <p>Give each worker its own credential. A 25 ns baseline check qualifies the device for the pinned course flow.</p>
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></div>
+          <h3>GPU-aware scheduling</h3>
+          <p>A campaign can ask for N GPUs per trial. Each worker gives every trial its own GPUs through <code>CUDA_VISIBLE_DEVICES</code> and reports how many are free, so two runs never share a card by accident.</p>
         </article>
-        <article>
-          <h3>Review the results</h3>
-          <p>Follow active trials and their logs, then export a verified build and its metrics from the coordinator.</p>
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/><path d="M9 12l2 2 4-4"/></svg></div>
+          <h3>Verified results only</h3>
+          <p>New machines must pass a worker test before they get real work. Each new best is re-run on a different worker, and metrics that aren't finite are rejected.</p>
         </article>
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg></div>
+          <h3>Fault tolerant by default</h3>
+          <p>Leases expire and are handed to another worker, and lost connections back off and reconnect. Out-of-memory runs shrink that worker's slots and are retried, with no lost or duplicated trials.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/></svg></div>
+          <h3>Multi-objective with constraints</h3>
+          <p>Optimise accuracy against time, power against area, or any mix of metrics. Use weights and scales, hard constraints, and a Pareto front to see the trade-offs.</p>
+        </article>
+        <article class="feature reveal">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></div>
+          <h3>Desktop apps with signed updates</h3>
+          <p>Coordinator and Worker apps for Windows and Linux, with WSL2 support. Updates are checked against an Ed25519 signature, and a headless CLI covers servers and CI.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section shell" id="use-cases">
+      <div class="section-head reveal">
+        <span class="kicker">Use cases</span>
+        <h2>If it runs independently and produces a score, it fits.</h2>
+        <p>TrialFleet makes no assumptions about your domain. A runnable command and a number to improve are all it needs.</p>
+      </div>
+      <div class="uses">
+        <article class="use reveal"><span class="tag">ml-pytorch</span><h3>Deep-learning tuning</h3><p>Learning rate, width, dropout and optimizer across every GPU in the lab, scored on a held-out validation split.</p>
+          <code>"lr": {"type": "float",
+  "low": 1e-4, "high": 0.3,
+  "log": true}</code></article>
+        <article class="use reveal"><span class="tag">vlsi-ppa</span><h3>Chip design PPA</h3><p>Clock period, utilisation and flow knobs through OpenROAD, minimising energy, delay and area together.</p>
+          <code>"objectives": {
+  "energy_uj": "min",
+  "area_mm2": "min"}</code></article>
+        <article class="use reveal"><span class="tag">simulation</span><h3>Simulations &amp; CFD</h3><p>Mesh density, solver tolerances and physical parameters, with constraints that rule out runs that don't converge.</p>
+          <code>"constraints": {
+  "residual": {"max": 1e-6}}</code></article>
+        <article class="use reveal"><span class="tag">compiler</span><h3>Build &amp; runtime flags</h3><p>Compiler flags, thread counts and cache sizes, benchmarked on real hardware and verified on a second machine.</p>
+          <code>"opt": ["-O2", "-O3",
+  "-Ofast"], "lto": [0, 1]</code></article>
+      </div>
+    </section>
+
+    <section class="section shell" id="benchmarks">
+      <div class="section-head reveal">
+        <span class="kicker">Benchmarks</span>
+        <h2>Measured, not promised.</h2>
+        <p>Reproducible with <code>python benchmark.py</code>. The search curves are medians over 20 seeds. The fleet run uses the real coordinator store on a simulated clock, with one worker going offline in the middle of the run.</p>
+      </div>
+      <div class="charts">
+        <figure class="chart reveal"><img src="benchmarks/hyperparameters.svg" alt="Best score so far against trials for the mixed hyper-parameter problem: TPE reaches the optimum region far sooner than random or local search" loading="lazy" width="760" height="420"><figcaption><b>Mixed hyper-parameters.</b> Categorical, integer and log-scaled float knobs together.</figcaption></figure>
+        <figure class="chart reveal"><img src="benchmarks/branin.svg" alt="Best score so far against trials on the Branin function" loading="lazy" width="760" height="420"><figcaption><b>Branin.</b> A classic continuous test with three equal global minima.</figcaption></figure>
+        <figure class="chart reveal"><img src="benchmarks/failing-flow.svg" alt="Best score so far when part of the search space crashes" loading="lazy" width="760" height="420"><figcaption><b>Failing flow.</b> Runs crash in part of the space; the model learns that region and avoids it.</figcaption></figure>
+        <figure class="chart reveal"><img src="benchmarks/fleet.svg" alt="Speed-up finishing 64 trials with 1, 2, 4 and 8 workers: 1.0, 1.6, 3.0 and 5.6 times" loading="lazy" width="760" height="420"><figcaption><b>Fleet scaling.</b> Speed-up on 64 ten-minute trials (11.0 h → 2.0 h), with the fastest worker offline for 30 minutes.</figcaption></figure>
+      </div>
+    </section>
+
+    <section class="section shell" id="sdk">
+      <div class="split">
+        <div class="reveal">
+          <span class="kicker">Developer experience</span>
+          <h2>Your code stays yours.</h2>
+          <p style="color:var(--muted);margin-top:14px">Wrap an existing training script or flow in a few lines. TrialFleet never imports your project. It calls a command, so any language or toolchain works.</p>
+          <ul class="checklist">
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span><b>Typed failure modes.</b> OOM, environment and genuine failures are reported separately, so the scheduler reacts correctly.</span></li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span><b>Artifacts with checksums.</b> Model weights, reports and netlists are packed and hashed with every result.</span></li>
+            <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span><b>Bring your own policy.</b> Use the built-in TPE, grid, random or local search, or drop in a Python <code>propose()</code> function.</span></li>
+          </ul>
+        </div>
+        <div class="code reveal">
+          <div class="code-tabs" role="tablist" aria-label="Code examples">
+            <button role="tab" aria-selected="true" aria-controls="code-eval" id="tab-eval">evaluator.py</button>
+            <button role="tab" aria-selected="false" aria-controls="code-campaign" id="tab-campaign" tabindex="-1">campaign.json</button>
+          </div>
+<pre id="code-eval" role="tabpanel" aria-labelledby="tab-eval"><code><span class="tok-k">from</span> trialfleet_sdk <span class="tok-k">import</span> run
+
+<span class="tok-k">def</span> <span class="tok-f">evaluate</span>(trial):
+    p = trial.params                     <span class="tok-c"># sampled by TPE</span>
+    model = build(p[<span class="tok-s">"hidden"</span>], p[<span class="tok-s">"dropout"</span>])
+    acc, secs = train(model, lr=p[<span class="tok-s">"lr"</span>],
+                      device=<span class="tok-s">"cuda"</span>)    <span class="tok-c"># GPU pinned for you</span>
+    trial.add_artifact(<span class="tok-s">"model.pt"</span>)
+    <span class="tok-k">return</span> {<span class="tok-s">"val_accuracy"</span>: acc, <span class="tok-s">"train_seconds"</span>: secs}
+
+<span class="tok-k">if</span> __name__ == <span class="tok-s">"__main__"</span>:
+    run(evaluate)</code></pre>
+<pre id="code-campaign" role="tabpanel" aria-labelledby="tab-campaign" hidden><code>{
+  <span class="tok-s">"adapter"</span>: <span class="tok-s">"ml-pytorch"</span>,
+  <span class="tok-s">"space"</span>: {
+    <span class="tok-s">"lr"</span>:      {<span class="tok-s">"type"</span>: <span class="tok-s">"float"</span>, <span class="tok-s">"low"</span>: <span class="tok-n">1e-4</span>, <span class="tok-s">"high"</span>: <span class="tok-n">0.3</span>, <span class="tok-s">"log"</span>: <span class="tok-k">true</span>},
+    <span class="tok-s">"hidden"</span>:  {<span class="tok-s">"type"</span>: <span class="tok-s">"int"</span>, <span class="tok-s">"low"</span>: <span class="tok-n">16</span>, <span class="tok-s">"high"</span>: <span class="tok-n">512</span>, <span class="tok-s">"log"</span>: <span class="tok-k">true</span>},
+    <span class="tok-s">"dropout"</span>: {<span class="tok-s">"type"</span>: <span class="tok-s">"float"</span>, <span class="tok-s">"low"</span>: <span class="tok-n">0</span>, <span class="tok-s">"high"</span>: <span class="tok-n">0.5</span>},
+    <span class="tok-s">"optimizer"</span>: [<span class="tok-s">"adam"</span>, <span class="tok-s">"sgd"</span>]
+  },
+  <span class="tok-s">"objectives"</span>: {
+    <span class="tok-s">"val_accuracy"</span>:  {<span class="tok-s">"direction"</span>: <span class="tok-s">"max"</span>, <span class="tok-s">"weight"</span>: <span class="tok-n">1</span>},
+    <span class="tok-s">"train_seconds"</span>: {<span class="tok-s">"direction"</span>: <span class="tok-s">"min"</span>, <span class="tok-s">"weight"</span>: <span class="tok-n">0.25</span>}
+  },
+  <span class="tok-s">"gpus"</span>: <span class="tok-n">1</span>,
+  <span class="tok-s">"budget"</span>: <span class="tok-n">40</span>
+}</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell">
+      <div class="cta reveal">
+        <h2>Put your idle hardware to work tonight.</h2>
+        <p>Download the Coordinator on one machine and the Worker on the rest. The quickstart campaign runs end to end in under five minutes.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="downloads.html">Download for free</a>
+          <a class="btn btn-ghost" href="docs.html">Adapt your own project</a>
+        </div>
       </div>
     </section>
   </main>
-  <footer class="shell"><span>Windows and Linux desktop apps</span><a href="downloads.html#updates">Updates and requirements</a></footer>
+
+  <footer>
+    <div class="shell">
+      <span>© 2026 TrialFleet · Distributed experiment optimizer</span>
+      <nav aria-label="Footer"><a href="docs.html">Docs</a><a href="downloads.html">Downloads</a><a href="skills/team-setup.md">LLM setup guide</a><a href="releases.json">Release feed</a><a href="https://github.com/Mazen91235/TrialFleet">GitHub</a></nav>
+    </div>
+  </footer>
 </body>
 </html>

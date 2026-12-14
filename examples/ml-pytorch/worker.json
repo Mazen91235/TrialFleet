@@ -1,0 +1,4 @@
+{
+  "adapter": "ml-pytorch",
+  "argv": ["/replace/with/python-that-has-torch", "/replace/with/absolute/path/to/examples/ml-pytorch/evaluator.py"]
+}

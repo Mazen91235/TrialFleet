@@ -34,7 +34,10 @@ function packageCard(item, version, withChecksum) {
   const extension = item.url.endsWith(".zip") ? "ZIP" : "TAR.GZ";
   const card = node("article", null, "package");
   const heading = node("div");
-  heading.append(node("h3", title), node("p", `v${version} · ${extension} · ${(item.size / 1048576).toFixed(1)} MB`));
+  const role = item.app === "coordinator" ? "Runs the search, stores results and hands out trials."
+    : "Runs trials on this machine using its CPUs, GPUs or WSL2.";
+  heading.append(node("h3", `TrialFleet ${title}`), node("p", role),
+    node("p", `v${version} · ${extension} · ${(item.size / 1048576).toFixed(1)} MB`));
   const link = node("a", "Download", "download");
   const url = new URL(item.url, document.baseURI);
   const localPreview = location.protocol === "file:" && url.protocol === "file:";
@@ -60,7 +63,7 @@ async function showDownloads() {
   const suggested = document.getElementById("suggested");
   try {
     const target = await detectedTarget(navigator);
-    let release = window.PPA_RELEASE;
+    let release = window.TRIALFLEET_RELEASE || window.PPA_RELEASE;
     if (!release) {
       const response = await fetch("releases.json");
       if (!response.ok) throw new Error("Release manifest is unavailable");
@@ -87,7 +90,10 @@ async function showDownloads() {
       }
     }
   } catch {
-    platform.textContent = "Download packages are currently unavailable.";
+    platform.textContent = "Packages aren't published on this site yet. ";
+    const link = node("a", "Run from source on GitHub");
+    link.href = "https://github.com/Mazen91235/TrialFleet#quickstart";
+    platform.append(link);
   }
 }
 

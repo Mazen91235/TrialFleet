@@ -1,158 +1,172 @@
-# PPA Coordinator
+<div align="center">
 
-Run a finite experiment campaign across your machine and teammates’ machines. The coordinator proposes trials, allocates leases, stores results and publishes a Pareto front. Workers execute a locally configured evaluator and return resource telemetry, logs and artifacts.
+<img src="site/favicon.svg" width="76" alt="TrialFleet logo">
 
-## Desktop downloads and updates
+# TrialFleet
 
-The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x64 TAR.GZ packages. Extract the whole archive and run its main executable. The helper engine and runtime folders stay beside it. The Linux packages are built on Ubuntu 24.04. Windows runs the mock workload locally and can launch PPA in WSL2 with the course tools and Python installed there. The Linux GUI runs PPA with an existing Linux course installation and system Python.
+**Turn every spare machine into one optimizer.**
 
-The Coordinator launcher browses for a campaign JSON, results database, shared worker registry, worker-test JSON, and an optional trusted Python policy. A policy defines `propose(campaign, trials, now, candidates)` and returns `(parameters, phase)` or `None`. Candidates are pairs of a configuration fingerprint and its parameter dictionary. Keep the policy quick and deterministic. The coordinator checks proposals against the configured space, phase, deadline, and trials already assigned. Changing the policy or qualification file requires a fresh results database. From source, run `python coordinator_app.py` or `python worker_app.py`.
+Distributed, fault-tolerant experiment search for ML training, chip-design flows, simulations, and anything else you can run and score.
+Windows and Linux desktop apps · GPU-aware workers · Bayesian (TPE) search · verified results
 
-The Worker launcher takes an endpoint, a local device credential file, and a worker state directory. For other projects, select **Custom** and browse to a local evaluator JSON that declares the adapter name and command. On Windows choose **PPA (WSL2)** for course runs and specify the Ubuntu distribution and accelerator checkout. Enable the Windows loopback bridge only when reaching the coordinator on the same Windows host through WSL NAT. The **Monitor** tab shows the execution environment, current jobs, local best verified result, and attempt logs. A token can be explicitly revealed from **View credential**.
+<img src="site/og-image.jpg" width="820" alt="TrialFleet: coordinator dashboard during a PyTorch hyper-parameter search on two workers">
 
-Use the Coordinator's **Settings** tab to set the listen address, TLS files, worker poll interval, lease duration, offline threshold, and retry delays. These settings apply the next time you open a campaign and are sent to workers on their next successful poll. Campaign resource limits and trial deadlines remain part of the campaign JSON.
+</div>
 
-Desktop app data defaults to `%LOCALAPPDATA%\PPA Coordinator` on Windows and `$XDG_STATE_HOME/ppa-coordinator` or `~/.local/state/ppa-coordinator` on Linux. If workers are already enrolled through the source app, select its existing `Agent/.state/workers.sqlite` in the Coordinator launcher instead of creating a new registry. Choose existing files when resuming a campaign. Windows WSL worker state defaults to the Linux user's home filesystem.
+---
 
-To make a release, update `VERSION` and run the following on each build OS:
+## Why
+
+Tuning anything expensive, like a neural network, an OpenROAD flow or a CFD solver, comes down to running many independent trials and keeping the best one. Most teams do this by hand on one machine, while laptops and GPU boxes sit idle and a lucky result gets mistaken for a real one.
+
+TrialFleet runs those trials on **every machine your team owns**. A coordinator proposes each next trial with a Bayesian model that learns from every result, failures included. Workers run your evaluator, wherever it lives, and stream back metrics, logs and artifacts. A new best only counts after it is **re-run on a second machine**.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/coordinator.png" alt="Coordinator dashboard"><br><sub><b>Coordinator.</b> Live KPIs, trials, devices, Pareto trade-offs and the verified best result. This is a real run: 40 PyTorch trials on 2 workers in about 5 minutes, reaching 0.981 validation accuracy.</sub></td>
+<td width="50%"><img src="docs/images/worker.png" alt="Worker app"><br><sub><b>Worker.</b> Connect a machine with a single credential file. It runs the mock, VLSI (WSL2) or any custom evaluator and shows its own jobs and logs.</sub></td>
+</tr>
+</table>
+
+## Features
+
+| | |
+|---|---|
+| **Search that learns** | Tree-structured Parzen Estimator with adaptive per-point kernels, a shrinking trust region around the best result, and space-filling startup. It handles choice lists, integer and float ranges, log scales, and spaces too large to enumerate. Grid, random and local search are built in, and you can plug in your own `propose()`. |
+| **Any workload** | The evaluator is a command that reads `request.json` and writes `result.json`, in any language or toolchain. The optional [Python SDK](trialfleet_sdk.py) turns it into a single `evaluate(trial)` function. |
+| **GPU-aware** | A campaign can require `gpus: N` per trial. Each worker gives every trial its own devices through `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` and only takes work it can place. |
+| **Multi-objective** | Minimise or maximise any number of metrics, with scales, weights, hard constraints and a Pareto front. |
+| **Trustworthy results** | Worker tests check every machine against a known answer before it gets real work. Promising results are re-run on a second machine. Non-finite metrics are rejected, and artifacts carry SHA-256 checksums. |
+| **Fault tolerant** | Leases expire and are reassigned, and lost workers back off and reconnect. OOM halves a worker's slots, like a TCP congestion window. Nothing is lost or counted twice, as the fleet benchmark shows under a worker outage. |
+| **Desktop apps** | Tk apps for Windows and Linux (WSL2-aware), plus a headless CLI. Updates are signed with Ed25519 and checksummed, then applied with automatic rollback. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    C[campaign.json<br/>space · objectives · budget] --> P
+    subgraph Coordinator
+      P[TPE proposer] --> L[Lease scheduler]
+      L --> J[(SQLite journal)]
+      J --> V[Verify & export]
+    end
+    L -- HTTPS leases --> W1[Worker · Windows + GPU]
+    L -- HTTPS leases --> W2[Worker · Linux 32 cores]
+    L -- HTTPS leases --> W3[Worker · WSL2]
+    W1 & W2 & W3 -- metrics · logs · artifacts --> J
+```
+
+1. **Describe the search.** Write a campaign JSON with knobs, objectives, constraints and a budget.
+2. **Plug in your evaluator.** Use any command, or `trialfleet_sdk.run(evaluate)`.
+3. **Add machines.** Each worker gets its own credential, passes a worker test, then pulls trials.
+4. **Get a verified winner.** Export the best run with artifacts, logs and checksums.
+
+## Quickstart
 
 ```bash
-python -m pip install -r requirements-build.txt
-python build_desktop.py native --feed https://YOUR-DOWNLOAD-HOST/releases.json --public-key release-public.pem
+git clone <this repository> trialfleet && cd trialfleet
+python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+python app.py                                      # coordinator with the mock campaign
 ```
 
-Use the private repo’s **Desktop packages** workflow to build both platforms, or place the native platform folders together under `dist/`. Generate the release site with the signing key kept outside the repository:
+In the coordinator, open **Devices → Start local mock worker**, then **Start dispatch**. To try a real deep-learning search, install PyTorch and scikit-learn, then:
 
 ```bash
-python build_desktop.py site --signing-key /path/to/release-signing.private.pem
+python app.py --campaign examples/ml-pytorch/campaign.json --db .state/ml.sqlite
+# in the app: Devices → Add device, save the credential file, then on any machine:
+python worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token \
+  --gpus 0 --adapter-name ml-pytorch --adapter-command python examples/ml-pytorch/evaluator.py
 ```
 
-Publish the generated website, `releases.json`, and `releases.json.sig` on a stable HTTPS host. Keep the same manifest URL across releases and publish its new version once all archives are available. You can serve archives alongside the website or use a Drive folder. To use Drive, upload each immutable versioned archive there, then give `build_desktop.py site --asset-urls links.json` a JSON object mapping each archive filename to its direct HTTPS download link. Use Drive's direct download link (`webContentLink`), rather than its preview URL. Test every link from a clean browser session and a client without Google credentials. The desktop updater needs the actual file bytes without a sign-in or confirmation page.
+Prebuilt apps are on the download site, which `build_desktop.py site` generates. See [docs/operations.md](docs/operations.md) for devices, HTTPS, resuming, releases and updates.
 
-The installed app checks the configured feed at startup and every 15 minutes while open. Use **Check for updates** any time or **Download update** when one is available. The app verifies the feed signature with its trusted Ed25519 public key. After confirmation, it downloads the package, checks its signed length and SHA-256, stages the replacement, and restarts. The updater restores the previous version if the new app fails to start. Keep databases, credentials and custom project files outside the extracted app folder. Let active jobs finish and stop the Worker before updating. The first upgrade from the 0.1.0 packages is a manual replacement because those packages only offered a browser download.
+## Bring your own project
 
-The private signing key stays with the release publisher. Never upload it beside the manifest. The bundled public key is safe to distribute with the apps. If using your own release key, generate a pair with `python build_desktop.py keys --private-key /safe/outside/release-signing.private.pem --public-key release-public.pem`, then build with that public key or select it through **Trusted update key**. Keep a backup of the signing key.
+```python
+# evaluator.py
+from trialfleet_sdk import run
 
-To preview the download site locally, run `python -m http.server 8000 --bind 127.0.0.1 --directory dist/site` and open `http://127.0.0.1:8000`. That local preview can also be used as an update feed at `http://127.0.0.1:8000/releases.json`.
+def evaluate(trial):
+    acc, secs = train(lr=trial.params["lr"], hidden=trial.params["hidden"],
+                      threads=trial.threads)          # GPUs already pinned
+    trial.add_artifact("model.pt")
+    return {"val_accuracy": acc, "train_seconds": secs}
 
-## Quick demo
-
-Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal and the PPA adapter. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.
-
-```powershell
-python -m pip install -r requirements.txt
-python -m unittest discover -s tests -v
-python app.py
+if __name__ == "__main__":
+    run(evaluate)
 ```
 
-Open **Devices → Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
-
-## Prepare the accelerator campaign
-
-The supplied campaign uses the completed `dev` revision `e88f905088d6398b7e7e3e898a2dea737873b1ca`. Every worker needs that commit in its own clone. Keep the clone and worker spool on the Linux filesystem when using WSL2. The desktop can run on Windows.
-
-Copy this `Agent` folder to the worker. In its Linux login shell, point the evaluator to the existing course installation. The shell path is optional if LibreLane 3.0.14 is already on PATH. The PDK path defaults to the Ciel layout below. The course adapter requires Icarus and VVP 12.
-
-```bash
-cd ~/Agent
-export AGENT_PPA_REPO="$HOME/Systolic-Convolution-Accelerator"
-export AGENT_PDK_ROOT="$HOME/.ciel/ciel/sky130/versions/8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
-export LIBRELANE_SHELL="$HOME/librelane/shell.nix"
-python3 evaluate.py preflight e88f905088d6398b7e7e3e898a2dea737873b1ca
+```jsonc
+// campaign.json
+{
+  "adapter": "ml-pytorch",
+  "space": {
+    "lr":        {"type": "float", "low": 1e-4, "high": 0.3, "log": true},
+    "hidden":    {"type": "int",   "low": 16,   "high": 512, "log": true},
+    "optimizer": ["adam", "sgd"]
+  },
+  "objectives": {
+    "val_accuracy":  {"direction": "max", "scale": 0.05},
+    "train_seconds": {"direction": "min", "scale": 10, "weight": 0.25}
+  },
+  "constraints": {"val_accuracy": {"min": 0.5}},
+  "gpus": 1, "budget": 40, "seconds": 600, "threads": 4
+}
 ```
 
-If Icarus resolves to a different installation, set `IVERILOG` and `VVP` to the version 12 executables. Pass preflight on each machine before adding it. Start each machine with one slot and up to four threads. The campaign has dispatch floors of 8 GiB available RAM and disk. The flow's actual peaks and retained runs may need substantially more space.
+| Example | What it shows |
+|---|---|
+| [`examples/quickstart`](examples/quickstart) | The smallest complete setup: campaign, worker test, worker config and a pure-Python evaluator. |
+| [`examples/ml-pytorch`](examples/ml-pytorch) | PyTorch MLP tuning with log-scaled ranges, two objectives, a constraint, CPU and one-GPU-per-trial variants, and a model artifact. Test accuracy is reported but never optimised. |
+| [`docs/vlsi-ppa.md`](docs/vlsi-ppa.md) | Power, performance and area tuning of a systolic convolution accelerator through LibreLane on SKY130. This is the project TrialFleet was first built for. |
 
-Start the PPA desktop on the coordinator in paused mode using a dedicated database.
+The full contract is in the [team setup guide](site/skills/team-setup.md). It is written so you can hand it to a coding assistant along with your repository.
 
-```powershell
-python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev-qualified.sqlite
-```
+## Benchmarks
 
-The sample budgets 20 logical trials across clock period, synthesis strategy, placement density and macro-safe die presets. It allows up to four hours per verified trial, including unit and RTL system tests, course signoff checks, and gate-level public, regression and reference tests. It ranks verified configurations by the mean of their baseline-relative time, area and energy, and shows the Pareto trade-offs. Course grading also depends on the comparison cohort and the grader’s hidden tests.
+All numbers come from `python benchmark.py`, which writes [`docs/benchmarks/results.json`](docs/benchmarks/results.json) and the charts below. Search problems report the median, over 20 seeds, of the best regret after 50 trials (lower is better).
 
-Optionally set an ISO 8601 `deadline` with an explicit offset in a copy of the manifest before the first launch. The coordinator stops offering trials when their configured runtime allowance no longer fits. A changed space, baseline weights or source revision needs a fresh database. An RTL variant can use a separate campaign pinned to its reviewed commit. The evaluator modifies the configuration in an isolated source snapshot. Relative geometry presets resolve to explicit die coordinates while preserving baseline SRAM placements and halos. Changing die dimensions can change routing, timing and power. The scored area counts standard-cell and macro instances.
+| Problem | TPE (default) | Local search | Random |
+|---|---:|---:|---:|
+| Mixed hyper-parameters (choice + int + log-float) | **0.043** | 0.074 | 0.727 |
+| Branin (2-D continuous) | **0.014** | 0.023 | 0.874 |
+| Hartmann-6 (6-D continuous) | 0.687 | **0.567** | 1.677 |
+| Flow tuning with a region where runs crash | **0.114** | 0.114 | 0.241 |
+| Deceptive 16×16 grid, two basins (hit rate for the global optimum) | **100%** | 80% | 25% (grid 0%) |
 
-## Qualify workers and run the clock probe
+<p>
+<img src="docs/benchmarks/hyperparameters.svg" width="49%" alt="Mixed hyper-parameter benchmark">
+<img src="docs/benchmarks/fleet.svg" width="49%" alt="Fleet scaling benchmark">
+</p>
 
-Open the gated clock probe with a fresh database. Its three optimization trials vary only `CLOCK_PERIOD` at 20, 18 and 17 ns. The 25 ns baseline is a separate per-worker test. The standard PPA campaign above uses the same worker qualification.
+**Fleet scaling** uses the real coordinator store on a simulated clock: 64 ten-minute trials on workers of mixed speed, with worker 0 (the fastest) offline from 0.5 h to 1.0 h.
 
-```powershell
-python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite
-```
+| Workers | Wall-clock | Speed-up | Utilisation | Leases reassigned | Trials finished |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 11.0 h | 1.0× | 100% | 0 | 64 / 64 |
+| 2 | 6.7 h | 1.6× | 95% | 1 | 64 / 64 |
+| 4 | 3.7 h | 3.0× | 93% | 1 | 64 / 64 |
+| 8 | 2.0 h | **5.6×** | 92% | 1 | 64 / 64 |
 
-1. Have each worker pass PPA preflight. Enroll and connect them with one slot and four threads. Select each device in **Devices** and click **Test worker**. Each test runs on the selected device, and the tests can run in parallel while optimization dispatch is paused.
-2. The coordinator automatically requires a full verified run and an intact artifact, checks the pinned revision and toolchain, and compares the published `base_p25` metrics. It requires exactly 20,693 cycles, with effective period, time, instance area and energy within 0.1% of 17.387 ns, 0.3598 ms, 0.962504 mm² and 7.016 µJ. Inspect failing comparisons, logs and failed attempts under **Trials and attempts → View attempt and logs**. Fix the problem and click **Test worker** again.
-3. Select **Start dispatch** when ready. Only workers marked **Verified** can receive optimization jobs. The enrolled credential and its verification are saved in the shared worker registry. A replacement machine needs its own enrollment and test. Use **Test worker** if you intentionally want to requalify an existing machine after a tool change. A new test blocks new optimization jobs for that worker until it passes. Qualification evidence is available in attempt history and separate from the optimization budget and winner.
+Speed-up is below linear because the added workers are 1–1.6× slower than worker 0, which is also the one that drops out. No trial is lost or counted twice.
 
-## Switch campaigns with the same workers
+## Project layout
 
-The coordinator defaults to the shared registry `.state/workers.sqlite`. Keep that file and the coordinator endpoint the same when you change `--campaign` and `--db`. Existing device tokens, worker state directories, and passing tests carry over. Use `--workers-db PATH` if you keep the registry elsewhere. The campaign database holds its own optimization trials, lease history, artifacts, and rankings.
+| Path | Purpose |
+|---|---|
+| `app.py`, `coordinator_app.py` | Coordinator HTTP service, desktop dashboard and launcher |
+| `worker.py`, `worker_app.py` | Worker engine (leases, GPU pinning, OOM back-off, reconnect) and desktop app |
+| `search.py` | Search spaces, TPE, grid, random and local policies, scoring, Pareto |
+| `store.py` | SQLite journal: trials, leases, attempts, verification, worker registry |
+| `trialfleet_sdk.py` | Python evaluator SDK |
+| `build_desktop.py`, `update_install.py` | PyInstaller packages, signed release feed, self-update |
+| `site/` | Landing page, downloads and docs |
+| `benchmark.py` | Search-quality and fleet-throughput benchmarks |
 
-For a new RTL variant, change the campaign's `settings.revision` and use a fresh results database. Keep the same qualification file reference. Each worker needs access to both commits. A changed qualification specification has its own tests in the same registry and does not reuse passes from an older specification. If the new RTL commit is missing from one worker, fix its checkout and click **Reconnect** to clear the hold for that campaign. Its enrollment and other qualifications are retained.
+Run the 36 tests with `python -m unittest discover -s tests -q`.
 
-When updating from the version that stored workers inside campaign databases, open the existing campaign with its original manifest and database once. The app moves its enrollments, active reconnect requests and qualification evidence into the shared registry. Repeat for any other old campaign databases with workers you want to preserve. Existing optimization results stay in their original databases. Subsequent launches reuse the shared registry automatically. Keep the registry private and back it up with the coordinator closed.
+## Security notes
 
-Run one coordinator per worker registry. Before switching campaigns, pause dispatch and let active optimization trials finish and upload their results. Close the coordinator, then reopen it on the new campaign. Workers can reconnect with their existing credential files.
-
-## Add a device
-
-1. Open **Devices → Add device**, enter its name and create a credential. **Show worker setup** expands instructions for Linux, WSL2 and Codespaces.
-2. Send the Agent folder and that device's credential privately. Create a plain-text `device.token` on the worker containing the copied value. On Linux run `chmod 600 device.token`.
-3. Choose a loopback/SSH route or a verified HTTPS endpoint.
-4. From the worker's regular shell, run:
-
-```bash
-python3 worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
-```
-
-Check that the device goes **Online** and reports resources above the campaign floors. For PPA, qualify the worker as described above. Removing a device revokes its active leases and permits its optimization trials to be assigned again. Enroll it again to issue a new credential.
-
-### Loopback and SSH
-
-On a Linux coordinator, another terminal on the same machine can use loopback. Windows and WSL2 can use loopback directly when mirrored networking allows the Linux process to reach the Windows service. For a Windows coordinator and a WSL2 worker on the **same physical machine** in NAT mode, append `--windows-python /mnt/c/Python312/python.exe` to the worker command. Change the path to match the host's Python installation. This uses WSL interop to reach the Windows coordinator's loopback and needs no listener on the LAN. For remote teammates, use SSH or HTTPS. A teammate with authorized SSH access to the coordinator can run this on their worker:
-
-```bash
-ssh -N -L 8765:127.0.0.1:8765 user@coordinator
-```
-
-If the coordinator has SSH access to the worker, run the reverse tunnel on the coordinator:
-
-```bash
-ssh -N -R 127.0.0.1:8765:127.0.0.1:8765 user@worker
-```
-
-For a private Codespace that you already have access to, run the reverse tunnel from the coordinator using GitHub CLI. Then use the ordinary loopback worker command in the Codespace. Keep its spool under a persistent `/workspaces` directory and account for Codespace suspension.
-
-```bash
-gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
-```
-
-### HTTPS
-
-For direct LAN or private-network access, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
-
-```powershell
-python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
-```
-
-Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-ca.pem` for a private signing CA. Both ends require TLS for direct remote connections. A disabled worker can still upload late logs from attempts it owned. Late outcomes cannot affect rankings.
-
-## Monitor, resume and finish
-
-- **Trials and attempts** lists completed, failed and reassigned work. Open an attempt for settings, validation evidence and its live log tail. Export a history CSV for analysis. **Trade-offs** lists nondominated, verified attempts.
-- **Devices** refreshes regularly. Open a worker to see its latest resource sample, processes, history and best verified attempt. Linux provides process-tree CPU, RSS and observed I/O through procfs or `psutil`. On Windows, install optional `psutil` for process counters. NVIDIA inventory and utilization describe the entire GPU. Per-process VRAM is shown when `nvidia-smi` exposes an allocation for a PID in the trial. Process-tree CPU uses 100% per logical core. Observed I/O may drop when child processes exit.
-- **Pause dispatch** lets in-flight evaluations finish. Workers reconnect at 30, 60, 120, 240, 480, 960 and then 1920 seconds. To skip the remaining delay for a worker that is reachable again, select it under **Devices** and click **Reconnect**. An updated, running worker checks for that request every few seconds during backoff. The request stays queued until its next normal poll. If the machine or worker process stopped, restart the worker with its existing credential and state directory. OOM failures lower slot limits and retry with fewer threads. Three successes permit a one-slot increase up to the worker's configured cap. The thresholds gate scheduling. Host or cgroup policy controls hard resource enforcement.
-- Reopen the app with the same manifest, results database and worker registry after reboot. Restart each worker with the same credential and spool. SQLite preserves campaign decisions, received logs, verified artifacts, rankings and journal state. A live worker can renew its lease if it reconnects before expiry. Work interrupted after expiry goes back to the pool and starts its flow from the beginning. To keep the coordinator reachable with the desktop closed, enable dispatch and reopen the same command with `--headless`. Arrange OS startup separately if needed.
-- **Commit verified improvements to local Git journal** records accepted improvements in a separate Git repository beside the database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
-- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
-
-## Adapt the project
-
-Use the [team setup guide](site/skills/team-setup.md), the [generic example](site/examples/), and the [repo-local onboarding skill](skills/adapt-coordinator/SKILL.md). An operator can advertise a custom evaluator using the Worker app's local evaluator JSON or `--adapter-name NAME --adapter-command ...`. Put `--adapter-command` after the worker's own options and follow it with the evaluator's command and flags. The trusted local argv receives an absolute `request.json` path as its final argument. The request includes parameters, phase, source settings, trial ID, wall-time limit and thread budget. The current directory is the attempt spool. Write `result.json` atomically and use stdout/stderr for logs.
-
-- Report `status` as `passed`, `failed`, `oom`, `timeout`, `environment`, or `interrupted`. Include a `reason` for failures and named finite `metrics` for a pass. For `verify`, set `validated: true` when the campaign's correctness tests pass.
-- For artifact-backed verification, write `artifact.tar.gz` beside the request and pass its SHA-256 as `artifact_sha`. Include effective settings and build/test evidence. For ML, score search trials on validation data and reserve held-out test reporting for the chosen setup.
-- Compare equal-budget search policies against random and grid over multiple seeds. Report best-so-far, Pareto results and time to target. For coordinator throughput, hold work constant and compare verified trials/hour, utilization, reassignments and time to recover for one versus several workers. Include a modest real workload before claiming real compute savings.
-
-Run `python benchmark.py --seeds 12 --budget 32` for a reproducible synthetic comparison. The output includes the per-policy hit rate for a known optimum and median best-so-far curve. This workload measures proposal quality on one synthetic surface.
+Each device has its own bearer credential, and the coordinator stores only a hash of it. Keep `device.token` files out of chat, logs and Git. Use HTTPS or an SSH tunnel beyond loopback ([guide](docs/operations.md#https)). Release manifests are signed with an Ed25519 key that never leaves the publisher's machine. Evaluator commands are configured locally on each worker, so the coordinator can send parameters but never commands.

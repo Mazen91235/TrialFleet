@@ -32,7 +32,7 @@ def main():
         timing = validate_timing(json.loads(connection_settings.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
         timing = DEFAULT_TIMING
-    window, outer = launch_window("PPA Coordinator", "Open a campaign and its local results database.")
+    window, outer = launch_window("TrialFleet Coordinator", "Open a campaign and its local results database.")
     tabs = ttk.Notebook(outer)
     tabs.pack(fill="both", expand=True)
     fields = ttk.Frame(tabs, padding=12)
@@ -41,8 +41,8 @@ def main():
     tabs.add(tuning, text="Settings")
     fields.columnconfigure(1, weight=1)
     tuning.columnconfigure(1, weight=1)
-    defaults = {"campaign": str(ROOT / "campaigns" / "ppa-clock-probe.json"),
-                "db": str(home / "clock-probe.sqlite"), "workers_db": str(home / "workers.sqlite"),
+    defaults = {"campaign": str(ROOT / "campaigns" / "mock.json"),
+                "db": str(home / "mock.sqlite"), "workers_db": str(home / "workers.sqlite"),
                 "policy": "", "qualification": "", "bind": "127.0.0.1", "port": "8765", "cert": "", "key": ""}
     variables = {key: tk.StringVar(value=saved.get(key) or value) for key, value in defaults.items()}
     for index, (key, title, kind) in enumerate((

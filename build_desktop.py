@@ -39,7 +39,7 @@ def native(feed, public_key=None):
     freeze("worker-engine", "worker_engine.py", working)
     packages = []
     for product in ("coordinator", "worker"):
-        name = f"ppa-{product}"
+        name = f"trialfleet-{product}"
         freeze(name, f"{product}_app.py", working, windowed=True)
         bundle = working / name
         shutil.copytree(working / "worker-engine", bundle / "engine" / "worker-engine")
@@ -61,6 +61,17 @@ def native(feed, public_key=None):
                          "size": archive.stat().st_size, "sha256": digest})
     (destination / "packages.json").write_text(json.dumps({"version": VERSION, "downloads": packages}, indent=2)
                                               + "\n", encoding="utf-8")
+
+
+def copy_site_content(target):
+    """Copy the static pages plus the example campaigns, SDK and benchmark charts they link to."""
+    shutil.copytree(ROOT / "site", target, dirs_exist_ok=True)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "worker.local.json")
+    shutil.copytree(ROOT / "examples", target / "examples", dirs_exist_ok=True, ignore=ignore)
+    shutil.copy2(ROOT / "trialfleet_sdk.py", target / "examples" / "trialfleet_sdk.py")
+    charts = ROOT / "docs" / "benchmarks"
+    if charts.is_dir():
+        shutil.copytree(charts, target / "benchmarks", dirs_exist_ok=True)
 
 
 def website(inputs, target, asset_urls=None, signing_key=None):
@@ -100,7 +111,7 @@ def website(inputs, target, asset_urls=None, signing_key=None):
         raise ValueError(f"Unmatched asset URLs: {', '.join(sorted(asset_urls.keys() - used_urls))}")
     if not downloads:
         raise ValueError("Build the desktop packages before assembling the site")
-    shutil.copytree(ROOT / "site", target, dirs_exist_ok=True)
+    copy_site_content(target)
     release = {"version": VERSION, "downloads": sorted(downloads, key=lambda row: (row["platform"], row["app"]))}
     data = (json.dumps(release, indent=2) + "\n").encode()
     (target / "releases.json").write_bytes(data)
@@ -109,7 +120,7 @@ def website(inputs, target, asset_urls=None, signing_key=None):
         signature.write_bytes(base64.b64encode(sign_release(signing_key, data)) + b"\n")
     elif signature.exists():
         signature.unlink()
-    (target / "release-data.js").write_text("window.PPA_RELEASE = " + json.dumps(release) + ";\n", encoding="utf-8")
+    (target / "release-data.js").write_text("window.TRIALFLEET_RELEASE = " + json.dumps(release) + ";\n", encoding="utf-8")
     print(f"Download site: {target / 'index.html'}")
 
 

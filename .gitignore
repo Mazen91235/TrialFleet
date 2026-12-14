@@ -13,3 +13,5 @@ worker-state/
 *.key
 *.private.pem
 verified-*/
+public/
+.vercel/
