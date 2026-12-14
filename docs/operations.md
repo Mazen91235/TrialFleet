@@ -110,4 +110,9 @@ The repository root holds a `vercel.json`. Vercel runs `scripts/build-site.sh`, 
 2. Leave **Framework Preset** on *Other* and **Root Directory** at the repository root. The build settings come from `vercel.json`.
 3. Deploy. Every push to `main` redeploys the site.
 
-To publish download packages too, run `python build_desktop.py site ...` (see [Desktop apps and updates](#desktop-apps-and-updates)) and serve that folder instead. Set `SITE_URL` when building elsewhere, for example `SITE_URL=https://example.com sh scripts/build-site.sh`.
+Releases are published on GitHub. For each version:
+
+1. Bump `VERSION`, push, and run the **Desktop packages** workflow with the feed `https://github.com/Mazen91235/TrialFleet/releases/latest/download/releases.json`.
+2. Download the `windows-x64` and `linux-x64` artifacts, then run `python build_desktop.py site --input <each packages.json> --asset-urls links.json --signing-key <private key>`. In `links.json`, map each archive name to `https://github.com/Mazen91235/TrialFleet/releases/download/vX.Y.Z/<name>`.
+3. Create the GitHub release `vX.Y.Z` with the four archives plus `releases.json` and `releases.json.sig`.
+4. Copy `releases.json`, `releases.json.sig` and `release-data.js` into `site/` and push, so the website's download buttons follow the new version. Set `SITE_URL` when building elsewhere, for example `SITE_URL=https://example.com sh scripts/build-site.sh`.
