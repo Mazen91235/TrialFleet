@@ -67,7 +67,8 @@ class SpaceTests(unittest.TestCase):
                  ({"space": {"x": [1, 2]}, "seeds": [{"x": 3}]}, "seed"),
                  ({"space": {"x": [1, 2]}, "constraints": {"loss": {}}}, "Constraint"),
                  ({"space": {"x": [1, 2]}, "objectives": {"loss": {"direction": "min", "scale": 1,
-                                                                    "weight": 0}}}, "weight")]
+                                                                    "weight": 0}}}, "weight"),
+                 ({"space": {"x": [1, 2]}, "score_label": ""}, "score_label")]
         for changes, message in cases:
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 campaign(**changes)
