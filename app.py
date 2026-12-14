@@ -19,7 +19,7 @@ from protocol import server
 from desktop_runtime import hidden_window, worker_command
 from records import export, journal
 from runtime_config import validate_timing
-from search import frontier, load_campaign, score, vector
+from search import fingerprint, frontier, load_campaign, score, vector
 from store import Store
 from worker import locked
 
@@ -123,7 +123,7 @@ def desktop(store, args, coordinator, errors):
     weights = {name: spec.get("weight", 1) if isinstance(spec, dict) else 1 for name, spec in objectives.items()}
     heaviest = [name for name, weight in weights.items() if weight == max(weights.values())]
     primary = store.campaign.get("score_metric") or (heaviest[0] if len(heaviest) == 1 else None)
-    best_label = store.campaign.get("score_label") or "Best score"
+    best_label = store.campaign.get("score_label") or ("Best score" if primary else "Combined vs baseline")
     for column, (key, label) in enumerate(((("best", best_label)), ("trials", "Trials passed"),
                                            ("running", "Running now"), ("workers", "Workers online"))):
         cards.columnconfigure(column, weight=1, uniform="kpi")
@@ -507,7 +507,18 @@ def desktop(store, args, coordinator, errors):
         if best:
             top = rows[best["attempt"]]
             metrics = model["trials"][model["attempts"][best["attempt"]]["trial"]]["metrics"]
-            kpi["best"].set(f"{metrics[primary]:.4g}" if primary in metrics else f"{best['score']:.4g}")
+            if primary in metrics:
+                kpi["best"].set(f"{metrics[primary]:.4g}")
+            else:
+                # Several targets: report the weighted combined score as a gain over the
+                # first seed (the baseline) once it is verified, else the raw score.
+                seeds = store.campaign.get("seeds") or [None]
+                base = next((score(store.campaign, model["trials"][row["trial"]]["metrics"]) for row in verified
+                             if seeds[0] and fingerprint(model["trials"][row["trial"]]["params"]) == fingerprint(seeds[0])), None)
+                if base:
+                    kpi["best"].set(f"{(base - best['score']) / abs(base):.1%} better")
+                else:
+                    kpi["best"].set(f"{best['score']:.4g}")
             summary.set(f"Trial {top[0]}  ·  {top[5]}  ·  on {top[2]}")
         for messages in (errors, notifications):
             while not messages.empty():
