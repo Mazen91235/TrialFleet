@@ -1,6 +1,7 @@
 {
   "adapter": "ppa",
   "settings": {"revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca"},
+  "qualification": "ppa-base-p25.json",
   "space": {
     "CLOCK_PERIOD": [25, 23, 21, 19, 17],
     "PL_TARGET_DENSITY_PCT": [45, 50, 55, 60],

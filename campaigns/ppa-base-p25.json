@@ -1,0 +1,22 @@
+{
+  "settings": {"revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca"},
+  "params": {"CLOCK_PERIOD": 25},
+  "threads": 4,
+  "exact_metrics": {"cycles": 20693},
+  "relative_metrics": {
+    "period_ns": 17.387,
+    "time_ms": 0.3598,
+    "area_mm2": 0.962504,
+    "energy_uJ": 7.016
+  },
+  "tolerance": 0.001,
+  "result_fields": {
+    "revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca",
+    "overrides": {"CLOCK_PERIOD": 25},
+    "toolchain": {
+      "librelane": "3.0.14",
+      "iverilog": "12",
+      "pdk": "8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
+    }
+  }
+}

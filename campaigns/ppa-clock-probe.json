@@ -1,11 +1,11 @@
 {
   "adapter": "ppa",
   "settings": {"revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca"},
+  "qualification": "ppa-base-p25.json",
   "space": {
-    "CLOCK_PERIOD": [25, 20, 18, 17]
+    "CLOCK_PERIOD": [20, 18, 17]
   },
   "seeds": [
-    {"CLOCK_PERIOD": 25},
     {"CLOCK_PERIOD": 20},
     {"CLOCK_PERIOD": 18},
     {"CLOCK_PERIOD": 17}
@@ -15,7 +15,7 @@
     "area_mm2": {"direction": "min", "scale": 0.962504, "positive": true},
     "energy_uJ": {"direction": "min", "scale": 7.016, "positive": true}
   },
-  "budget": 4,
+  "budget": 3,
   "attempts": 4,
   "memory_mb": 8192,
   "disk_mb": 8192,

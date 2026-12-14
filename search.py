@@ -17,7 +17,8 @@ def fingerprint(value):
 
 def load_campaign(path):
     from pathlib import Path
-    campaign = json.loads(Path(path).read_text(encoding="utf-8"))
+    path = Path(path)
+    campaign = json.loads(path.read_text(encoding="utf-8"))
     if not campaign["adapter"] or not campaign["objectives"] or not campaign["space"]:
         raise ValueError("Adapter, objectives and candidate space are required")
     if any(not values for values in campaign["space"].values()):
@@ -43,6 +44,16 @@ def load_campaign(path):
     campaign.setdefault("verify_seconds", campaign["seconds"])
     if campaign["verify_seconds"] < 1 or (campaign.get("screen") and campaign["budget"] < 2):
         raise ValueError("Screening requires a positive verification duration and budget of at least two")
+    if "qualification" in campaign:
+        spec = campaign["qualification"]
+        if isinstance(spec, str):
+            spec = json.loads((path.parent / spec).read_text(encoding="utf-8"))
+        if (not spec["params"] or not spec["exact_metrics"] or not spec["relative_metrics"] or
+                any(not math.isfinite(value) or value <= 0 for value in spec["relative_metrics"].values()) or
+                not 0 < spec["tolerance"] < 1 or type(spec["threads"]) is not int or
+                not 1 <= spec["threads"] <= 32):
+            raise ValueError("Invalid worker qualification specification")
+        campaign["qualification"] = spec
     return campaign
 
 

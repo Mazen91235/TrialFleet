@@ -10,10 +10,10 @@ from worker import write
 
 def manifest(store, attempt):
     row = store.outcome(attempt)
-    if row["phase"] != "verify" or row["status"] != "passed":
+    if row["phase"] not in {"verify", "qualify"} or row["status"] != "passed":
         raise ValueError("Select a verified passing attempt")
     return {"campaign": fingerprint(store.campaign), "attempt": attempt, "device": row["device"],
-            "trial": row["trial"], "parameters": row["params"], "objectives": row["metrics"],
+            "trial": row["trial"], "phase": row["phase"], "parameters": row["params"], "objectives": row["metrics"],
             "result": row["result"], "artifact_sha256": row["artifact_sha"],
             "started": row["started"], "ended": row["ended"]}
 
