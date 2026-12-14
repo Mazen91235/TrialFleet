@@ -50,7 +50,7 @@
       <h2>Install</h2>
       <p>Extract the whole archive and open the Coordinator or Worker executable inside. Nothing is written to the system: campaigns, results and worker credentials live in your user profile (<code>%LOCALAPPDATA%\TrialFleet</code> on Windows, <code>~/.local/state/trialfleet</code> on Linux), so you can replace the app folder safely.</p>
       <h2>Update</h2>
-      <p>Set the <a href="releases.json">release feed</a> in either app and select <b>Check for updates</b>. Before anything is installed, the apps check the feed's Ed25519 signature and each package's SHA-256 checksum. Then they install and restart, after you confirm.</p>
+      <p>Install once; after that the apps update themselves. When a new version is out, each app asks you to update as it starts, checks the <a href="releases.json">release feed</a>'s Ed25519 signature and the package's SHA-256 checksum, then installs and restarts.</p>
       <h2>Try it without any project</h2>
       <p>Open the Coordinator with the default <code>mock</code> campaign and click <b>Start local mock worker</b>. To try real GPU work, use the <a href="examples/ml-pytorch/campaign.json">PyTorch example</a>.</p>
       <h2>From source</h2>

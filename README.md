@@ -38,7 +38,7 @@ TrialFleet runs those trials on **every machine your team owns**. A coordinator 
 | **Multi-objective** | Minimise or maximise any number of metrics, with scales, weights, hard constraints and a Pareto front. |
 | **Trustworthy results** | Worker tests check every machine against a known answer before it gets real work. Promising results are re-run on a second machine. Non-finite metrics are rejected, and artifacts carry SHA-256 checksums. |
 | **Fault tolerant** | Leases expire and are reassigned, and lost workers back off and reconnect. OOM halves a worker's slots, like a TCP congestion window. Nothing is lost or counted twice, as the fleet benchmark shows under a worker outage. |
-| **Desktop apps** | Tk apps for Windows and Linux (WSL2-aware), plus a headless CLI. Updates are signed with Ed25519 and checksummed, then applied with automatic rollback. |
+| **Desktop apps** | Tk apps for Windows and Linux (WSL2-aware), plus a headless CLI. Add a worker by pasting one join code. Built-in guided tours walk new users through every step. Updates are required at startup, signed with Ed25519 and checksummed, then applied with automatic rollback. |
 
 ## How it works
 

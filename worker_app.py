@@ -13,10 +13,11 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from desktop_fields import add_field, launch_window, scrollable
+from desktop_tour import Step, Tour, offer, tour_button, walk_tour
 from join import read_code, save_code
 from desktop_runtime import FROZEN, ROOT, hidden_window, state_home, worker_command
 from desktop_theme import dark_theme
-from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
+from desktop_updates import VERSION, configure_feed, configure_key, require_latest
 from search import score
 from worker import read, write
 from update_install import mark_ready
@@ -214,7 +215,8 @@ def main():
 
     section(0, "1  Join a coordinator")
     ttk.Label(page, text="Join code").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=5)
-    ttk.Entry(page, textvariable=join_code, show="•").grid(row=1, column=1, sticky="ew", pady=5)
+    join_entry = ttk.Entry(page, textvariable=join_code, show="•")
+    join_entry.grid(row=1, column=1, sticky="ew", pady=5)
 
     def paste():
         try:
@@ -222,7 +224,8 @@ def main():
         except tk.TclError:
             status.set("The clipboard is empty. Copy the join code on the coordinator first.")
 
-    ttk.Button(page, text="Paste", command=paste).grid(row=1, column=2, padx=(8, 0))
+    paste_button = ttk.Button(page, text="Paste", command=paste)
+    paste_button.grid(row=1, column=2, padx=(8, 0))
     ttk.Label(page, textvariable=joined, style="Muted.TLabel", wraplength=640).grid(
         row=2, column=1, columnspan=2, sticky="w")
 
@@ -300,13 +303,17 @@ def main():
     tools.grid(row=4, column=1, sticky="w", pady=7)
     ttk.Button(tools, text="View credential", command=view_credential).pack(side="left")
     ttk.Button(tools, text="Trusted update key", command=lambda: configure_key(window)).pack(side="left", padx=8)
+    ttk.Button(tools, text="Release feed", command=lambda: configure_feed(window)).pack(side="left")
     _, make_text, *_ = dark_theme(window)
     health = tk.StringVar(value="No worker sample yet")
     best = tk.StringVar(value="No verified optimization results yet")
     current = tk.StringVar(value="No active trial")
-    ttk.Label(monitor, textvariable=health).pack(anchor="w")
-    ttk.Label(monitor, textvariable=current).pack(anchor="w", pady=(8, 0))
-    ttk.Label(monitor, textvariable=best, style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+    health_label = ttk.Label(monitor, textvariable=health)
+    health_label.pack(anchor="w")
+    current_label = ttk.Label(monitor, textvariable=current)
+    current_label.pack(anchor="w", pady=(8, 0))
+    best_label = ttk.Label(monitor, textvariable=best, style="Muted.TLabel")
+    best_label.pack(anchor="w", pady=(2, 10))
     history = ttk.Treeview(monitor, columns=("trial", "phase", "status", "parameters"), show="headings", height=6)
     for name, width in (("trial", 80), ("phase", 120), ("status", 125), ("parameters", 480)):
         history.heading(name, text=name.title())
@@ -323,8 +330,8 @@ def main():
     status = tk.StringVar(value="Stopped")
     buttons = ttk.Frame(outer)
     buttons.pack(side="bottom", fill="x", pady=(10, 0), before=notebook)
-    ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850).pack(
-        side="bottom", anchor="w", pady=(8, 0), before=buttons)
+    status_label = ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850)
+    status_label.pack(side="bottom", anchor="w", pady=(8, 0), before=buttons)
     replies = queue.Queue()
     running = None
     starting = False
@@ -388,16 +395,8 @@ def main():
 
     start_button = ttk.Button(buttons, text="Start worker", command=start, style="Primary.TButton")
     start_button.pack(side="left")
-    ttk.Button(buttons, text="Stop worker", command=stop).pack(side="left", padx=8)
-    update = ttk.Button(buttons, text="Check for updates",
-                        command=lambda: check_updates(window, "worker", lambda: not starting and
-                                                      (not running or running[0].poll() is not None) and
-                                                      data_outside_installation(variables["state"].get(),
-                                                                               variables["credential"].get(),
-                                                                               variables["evaluator"].get())))
-    update.pack(side="left")
-    watch_updates(window, "worker", update)
-    ttk.Button(buttons, text="Release feed", command=lambda: configure_feed(window)).pack(side="left", padx=8)
+    stop_button = ttk.Button(buttons, text="Stop worker", command=stop)
+    stop_button.pack(side="left", padx=8)
     ttk.Label(buttons, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
 
     def refresh():
@@ -468,12 +467,94 @@ def main():
             window.after(1200, refresh)
 
     describe_connection()
+
+    def connected():
+        path = variables["credential"].get().strip()
+        return bool(path) and Path(path).expanduser().is_file()
+
+    def to_setup():
+        notebook.select(setup)
+
+    def paste_code():
+        to_setup()
+        paste()
+        join_entry.focus_set()
+
+    worker_steps = [
+        Step(hero=True, next_label="Start the tour", title="Welcome to TrialFleet Worker", body=(
+            "This app lends this computer to a **TrialFleet coordinator**. The coordinator sends trials (one "
+            "setting to try each), this computer runs them, and the results flow back automatically.\n\n"
+            "The tour shows what you need, what to enter in each field, and what you'll see once it runs. "
+            "About a minute. Use ← → to move and Esc to leave.")),
+        Step(title="What you need", before=to_setup, body=lambda: (
+            ("You're already connected to a coordinator, so you can skip straight to **Start worker**.\n\n"
+             if connected() else
+             "- **A join code** from whoever runs the coordinator (Devices → Add device → Create join code).\n")
+            + "- **For the demo (Mock):** nothing else.\n"
+            "- **For your own project (Custom):** the project's evaluator JSON, e.g. "
+            "`examples/ml-pytorch/worker.json`, and its tools installed (Python, PyTorch…).\n"
+            "- **For VLSI PPA:** " + ("WSL2 Ubuntu" if os.name == "nt" else "Linux") +
+            " with the course tools and the accelerator checkout (see the PPA guide).")),
+        Step(section="1 · Connect", title="Paste the join code", before=to_setup,
+             target=lambda: [join_entry, paste_button], side="below", body=(
+            "Click **Paste** after copying the code on the coordinator. It holds the coordinator's address, this "
+            "computer's own password and the coordinator's security certificate, so there's nothing else to type.\n\n"
+            "Treat it like a password. You paste it **once**; the worker remembers the connection.")),
+        Step(section="2 · Workload", title="What this computer runs", before=to_setup,
+             target=lambda: [picker, mode_rows], side="below", body=(
+            "- **Mock**: a built-in demo that needs no setup.\n"
+            "- **PPA" + (" (WSL2)" if os.name == "nt" else "") + "**: the VLSI flow. Enter the accelerator "
+            "checkout" + (" and your WSL distribution (usually Ubuntu)" if os.name == "nt" else "") + ".\n"
+            "- **Custom**: any project. Choose its **evaluator JSON**, which says which command runs one trial.\n\n"
+            "It must match the coordinator's campaign, or no trials arrive.")),
+        Step(section="2 · Workload", title="How much work at once", before=to_setup,
+             target=lambda: page.grid_slaves(row=5) + page.grid_slaves(row=6), side="below", body=(
+            "- **Trials at the same time**: start with 1. Use the number of GPUs for GPU work, or more on a "
+            "big CPU machine.\n"
+            "- **CPU threads per trial**: cores each trial may use. Trials at once × threads should not exceed "
+            "this computer's cores.\n\n"
+            "If a trial runs out of memory, the worker lowers this automatically and retries.")),
+        Step(section="Advanced", title="Rarely needed settings", before=to_setup, target=lambda: more,
+             side="right", body=(
+            "The address, credential and certificate the join code filled in, the worker's data folder, the "
+            "trusted update key and the release feed. You normally never touch these.")),
+        Step(section="Run", title="Start the worker", target=lambda: start_button, side="above", body=(
+            "The worker connects and the line below shows what it's doing: **connecting**, **waiting for work** "
+            "or **running**. On the coordinator it appears as **Online**.\n\n"
+            "If the campaign has a worker test, the coordinator first sends one known case to check this "
+            "computer's setup.")),
+        Step(section="Watch", title="The Monitor tab", before=lambda: notebook.select(monitor),
+             target=lambda: [health_label, current_label, best_label], side="below", body=(
+            "Live CPU, memory, disk and GPU use, the trials running right now and the best verified result this "
+            "computer has produced.")),
+        Step(section="Watch", title="History and logs", before=lambda: notebook.select(monitor),
+             target=lambda: [history, log_frame], side="above", body=(
+            "Every trial this computer ran. Click one to see its log below; with nothing selected, the log "
+            "follows the current trial.")),
+        Step(section="Run", title="Stopping", before=to_setup, target=lambda: [stop_button, status_label],
+             side="above", body=(
+            "**Stop worker** lets the current trial finish and report first. Closing the window asks before "
+            "stopping. You can start again any time; the coordinator resumes where it left off.")),
+        Step(title="You're ready", next_label="Close", before=to_setup,
+             action=None if connected() else ("Paste my join code", paste_code), body=(
+            ("Start the worker when you're ready." if connected() else
+             "Copy a join code on the coordinator, then click **Paste my join code**, pick the workload and "
+             "press **Start worker**.")
+            + "\n\nReplay this tour any time with **? Take the tour**.")),
+    ]
+    worker_tour = Tour(window, worker_steps, "worker")
+    tour_button(window.header_bar, lambda: worker_tour.start()).pack(side="right")
     window.protocol("WM_DELETE_WINDOW", close)
     if "--gui-smoke" in sys.argv:
         assert len(notebook.tabs()) == 2
         format_test = describe_health({"cpu_pct": 20, "cpus": 8})
         assert "20%" in format_test
+        window.after(100, lambda: walk_tour(worker_tour))
         window.after(300, window.destroy)
+    else:
+        require_latest(window, "worker", lambda: (variables["state"].get(), variables["credential"].get(),
+                                                  variables["evaluator"].get()),
+                       then=lambda: offer(window, worker_tour))
     refresh()
     mark_ready()
     window.mainloop()
