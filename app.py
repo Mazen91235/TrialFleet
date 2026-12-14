@@ -343,6 +343,19 @@ def desktop(store, args, coordinator, errors):
             store.remove(device)
             set_status(f"Removed {label}. Its attempt history is available.")
 
+    def reconnect_device():
+        device = selected(device_view)
+        if not device:
+            set_status("Select a device to reconnect.")
+            return
+        try:
+            store.request_reconnect(device)
+        except ValueError as exc:
+            set_status(str(exc))
+            return
+        name = model["devices"][device]["name"]
+        set_status(f"Reconnect requested for {name}. Its running worker will retry when reachable.")
+
     def test_worker():
         device = selected(device_view)
         if not device:
@@ -401,6 +414,7 @@ def desktop(store, args, coordinator, errors):
         ttk.Button(device_tools, text="Test worker", command=test_worker, style="Primary.TButton").pack(
             side="left", padx=(6, 0))
     ttk.Button(device_tools, text="View device", command=show_device).pack(side="left", padx=6)
+    ttk.Button(device_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=(0, 6))
     ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
     local_process = [None]
     if store.campaign["adapter"] == "mock":
@@ -448,6 +462,8 @@ def desktop(store, args, coordinator, errors):
                          for attempt in attempts)
             state_text = ("Removed" if not row["enabled"] else "Awaiting worker" if not row["seen"]
                           else f"Online · {active} active" if online else "Stale")
+            if row["reconnect_pending"]:
+                state_text = "Reconnect queued"
             cpu = health.get("cpu_pct")
             gpu = ", ".join(f"{g['name']} ({g['usage_pct']}%)" if g["usage_pct"] is not None else g["name"]
                             for g in health.get("gpus", []))
@@ -455,7 +471,7 @@ def desktop(store, args, coordinator, errors):
             if has_qualification:
                 check = row["qualification"]["status"]
                 label = {"untested": "Untested", "queued": "Test queued", "running": "Testing",
-                         "passed": "Verified", "failed": "Test failed", "retest": "Retest required"}[check]
+                         "passed": "Verified", "failed": "Test failed"}[check]
                 if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"]["threads"]:
                     label = "Needs test threads"
                 identification += (label,)
@@ -507,6 +523,8 @@ def desktop(store, args, coordinator, errors):
         assert style.lookup("Treeview", "background") == field
         assert style.lookup("Treeview", "foreground", ["selected"]) == "#ffffff"
         assert style.lookup("TEntry", "fieldbackground") == field
+        assert any(isinstance(child, ttk.Button) and child.cget("text") == "Reconnect"
+                   for child in device_tools.winfo_children())
         if has_qualification:
             assert "Qualification" in device_view["columns"]
             assert any(isinstance(child, ttk.Button) and child.cget("text") == "Test worker"

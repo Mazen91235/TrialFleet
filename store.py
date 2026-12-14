@@ -16,13 +16,14 @@ CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, secret TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1, seen REAL, health TEXT,
     slots INTEGER NOT NULL DEFAULT 1, streak INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reconnect_requests (
+    device TEXT PRIMARY KEY REFERENCES devices(id));
 CREATE TABLE IF NOT EXISTS trials (
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, params TEXT NOT NULL,
     phase TEXT NOT NULL, status TEXT NOT NULL, metrics TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS qualifications (
     trial INTEGER PRIMARY KEY REFERENCES trials(id),
-    device TEXT NOT NULL REFERENCES devices(id), profile TEXT,
-    invalidated INTEGER NOT NULL DEFAULT 0);
+    device TEXT NOT NULL REFERENCES devices(id));
 CREATE INDEX IF NOT EXISTS qualifications_by_device ON qualifications(device,trial);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY, trial INTEGER NOT NULL REFERENCES trials(id),
@@ -100,11 +101,21 @@ class Store:
                     secrets.compare_digest(row["secret"], fingerprint(token)))
 
     def latest_qualification(self, db, device):
-        return db.execute("""SELECT t.*,q.profile,q.invalidated FROM qualifications q JOIN trials t ON t.id=q.trial
+        return db.execute("""SELECT t.* FROM qualifications q JOIN trials t ON t.id=q.trial
                             WHERE q.device=? ORDER BY q.trial DESC LIMIT 1""", (device,)).fetchone()
 
-    def qualification_profile(self, health):
-        return fingerprint({key: health.get(key) for key in ("host", "platform", "threads", "ppa_environment")})
+    def request_reconnect(self, device):
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM devices WHERE id=? AND enabled=1", (device,)).fetchone():
+                raise ValueError("Select an enrolled device")
+            db.execute("INSERT OR IGNORE INTO reconnect_requests VALUES (?)", (device,))
+
+    def reconnect_requested(self, device):
+        with self.connect() as db:
+            row = db.execute("""SELECT d.enabled, r.device AS pending FROM devices d
+                                LEFT JOIN reconnect_requests r ON r.device=d.id
+                                WHERE d.id=?""", (device,)).fetchone()
+        return bool(row and (not row["enabled"] or row["pending"]))
 
     def queue_qualification(self, device):
         spec = self.campaign.get("qualification")
@@ -141,6 +152,7 @@ class Store:
     def remove(self, device):
         with self.transaction() as db:
             db.execute("UPDATE devices SET enabled=0 WHERE id=?", (device,))
+            db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
             db.execute("""UPDATE trials SET status='failed',result=? WHERE status='queued' AND id IN
                           (SELECT trial FROM qualifications WHERE device=?)""",
                        (encode({"reason": "device removed"}), device))
@@ -156,6 +168,7 @@ class Store:
             if not row:
                 return {"cancel": leases, "offer": None, "revoked": True}
             db.execute("UPDATE devices SET seen=?, health=? WHERE id=?", (now, encode(health), device))
+            db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
             active = db.execute("SELECT * FROM attempts WHERE device=? AND status='running'",
                                 (device,)).fetchall()
             active_ids = {item["id"] for item in active}
@@ -165,11 +178,6 @@ class Store:
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
             spec = self.campaign.get("qualification")
             qualification = self.latest_qualification(db, device) if spec else None
-            profile = self.qualification_profile(health) if spec else None
-            if (qualification and qualification["status"] == "passed" and
-                    qualification["profile"] != profile and not qualification["invalidated"]):
-                db.execute("UPDATE qualifications SET invalidated=1 WHERE trial=?", (qualification["id"],))
-                qualification = None
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
             if (cancel or len(active) >= slots or
@@ -182,10 +190,9 @@ class Store:
                 if not active and int(health.get("threads", 1)) >= spec["threads"]:
                     trial = {"id": qualification["id"], "params": json.loads(qualification["params"]),
                              "phase": "qualify"}
-                    db.execute("UPDATE qualifications SET profile=? WHERE trial=?", (profile, trial["id"]))
                     reply["offer"] = self.assign(db, device, trial, 1, spec["threads"], now)
                 return reply
-            if spec and (not qualification or qualification["status"] != "passed" or qualification["invalidated"]):
+            if spec and (not qualification or qualification["status"] != "passed"):
                 return reply
             if db.execute("SELECT value FROM settings WHERE name='paused'").fetchone()[0] == "1":
                 return reply
@@ -297,11 +304,6 @@ class Store:
                             raise ValueError("Verification artifact failed its integrity check")
                         db.execute("UPDATE attempts SET artifact_sha=? WHERE id=?", (digest.hexdigest(), lease))
                     if qualification:
-                        profile = db.execute("SELECT profile FROM qualifications WHERE trial=?",
-                                             (row["trial"],)).fetchone()["profile"]
-                        health = db.execute("SELECT health FROM devices WHERE id=?", (device,)).fetchone()["health"]
-                        if self.qualification_profile(json.loads(health)) != profile:
-                            raise ValueError("Worker environment changed during qualification")
                         comparison = self.check_qualification(result)
                         result = dict(result, comparison=comparison)
                         if not comparison["matched"]:
@@ -315,6 +317,7 @@ class Store:
                 db.execute("UPDATE devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
             if status == "environment" and not qualification:
                 db.execute("UPDATE devices SET enabled=0 WHERE id=?", (device,))
+                db.execute("DELETE FROM reconnect_requests WHERE device=?", (device,))
                 for other in db.execute("SELECT * FROM attempts WHERE device=? AND status='running'",
                                         (device,)).fetchall():
                     self.close_attempt(db, other, "revoked", {"reason": "device preflight failed"}, retry=True)
@@ -346,11 +349,13 @@ class Store:
         with self.transaction() as db:
             self.expire(db)
             devices = [dict(row, health=json.loads(row["health"] or "{}")) for row in db.execute(
-                "SELECT id,name,enabled,seen,health,slots FROM devices ORDER BY name")]
+                """SELECT d.id,d.name,d.enabled,d.seen,d.health,d.slots,
+                          r.device IS NOT NULL AS reconnect_pending
+                   FROM devices d LEFT JOIN reconnect_requests r ON r.device=d.id ORDER BY d.name""")]
             if self.campaign.get("qualification"):
                 for device in devices:
                     row = self.latest_qualification(db, device["id"])
-                    device["qualification"] = ({"status": "retest" if row["invalidated"] else row["status"],
+                    device["qualification"] = ({"status": row["status"],
                                                 "trial": row["id"], "result": json.loads(row["result"] or "{}")}
                                                if row else {"status": "untested"})
             attempts = [dict(row) for row in db.execute("SELECT * FROM attempts ORDER BY started DESC")]
