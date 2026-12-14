@@ -15,9 +15,10 @@ from tkinter import messagebox, ttk
 from desktop_fields import add_field, launch_window
 from desktop_runtime import FROZEN, ROOT, hidden_window, state_home, worker_command
 from desktop_theme import dark_theme
-from desktop_updates import VERSION, check_updates, configure_feed
+from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
 from search import vector
 from worker import read, write
+from update_install import mark_ready
 
 
 def safe_read(path):
@@ -54,6 +55,14 @@ def launch_worker(values, home, session):
     env = dict(os.environ)
     mode = values["mode"]
     adapter = "mock" if mode == "Mock" else "ppa"
+    custom = None
+    if mode == "Custom":
+        custom = read(Path(values["evaluator"]).expanduser())
+        adapter = custom["adapter"]
+        if (not isinstance(adapter, str) or not adapter.strip() or
+                not isinstance(custom["argv"], list) or not custom["argv"] or
+                not all(isinstance(arg, str) and arg for arg in custom["argv"])):
+            raise ValueError("The evaluator file must specify an adapter name and a nonempty argv list")
     slots, threads = int(values["slots"]), int(values["threads"])
     credential = Path(values["credential"]).expanduser().resolve()
     endpoint = values["endpoint"]
@@ -62,7 +71,8 @@ def launch_worker(values, home, session):
     ca = Path(values["ca"]).expanduser().resolve() if values["ca"] else None
     if ca and not ca.is_file():
         raise ValueError("The selected CA file does not exist")
-    argv = ["--endpoint", endpoint, "--adapter", adapter, "--slots", str(slots), "--threads", str(threads)]
+    argv = ["--endpoint", endpoint, "--adapter", "mock" if custom else adapter,
+            "--slots", str(slots), "--threads", str(threads)]
     filename = f"desktop-{session}"
 
     if mode == "PPA (WSL2)":
@@ -103,6 +113,8 @@ def launch_worker(values, home, session):
             command += ["--ca", str(ca)]
     local_root.mkdir(parents=True, exist_ok=True)
     log = home / f"{filename}.log"
+    if custom:
+        command += ["--adapter-name", adapter, "--adapter-command", *custom["argv"]]
     with log.open("wb", buffering=0) as handle:
         process = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, creationflags=hidden_window())
@@ -178,24 +190,26 @@ def main():
     notebook.add(monitor, text="Monitor")
     setup.columnconfigure(1, weight=1)
     defaults = {"endpoint": "http://127.0.0.1:8765", "credential": "", "ca": "", "state": "",
-                "mode": "Mock", "slots": "1", "threads": "4", "repo": "", "distro": "Ubuntu"}
+                "mode": "Mock", "slots": "1", "threads": "4", "repo": "", "distro": "Ubuntu", "evaluator": ""}
     variables = {key: tk.StringVar(value=saved.get(key, value)) for key, value in defaults.items()}
-    modes = ["Mock", "PPA (WSL2)" if os.name == "nt" else "PPA"]
+    modes = ["Mock", "PPA (WSL2)" if os.name == "nt" else "PPA", "Custom"]
     ttk.Label(setup, text="Evaluator").grid(row=0, column=0, sticky="w", pady=5)
     ttk.Combobox(setup, values=modes, textvariable=variables["mode"], state="readonly").grid(
         row=0, column=1, sticky="ew", pady=5)
     options = [("endpoint", "Coordinator endpoint", None), ("credential", "Device credential file", "open"),
                ("ca", "Private CA (optional)", "open"), ("repo", "Accelerator checkout (PPA)", "folder"),
                ("state", "Worker state folder (optional)", "folder"), ("slots", "Slots", None),
-               ("threads", "Threads per trial", None)]
+               ("threads", "Threads per trial", None), ("evaluator", "Custom evaluator JSON", "open")]
     if os.name == "nt":
         options.append(("distro", "WSL distribution (PPA)", None))
     for index, (key, label, mode) in enumerate(options, 1):
         add_field(setup, index, label, variables[key], mode)
     bridge = tk.BooleanVar(value=saved.get("bridge", False))
+    next_row = len(options) + 1
     if os.name == "nt":
         ttk.Checkbutton(setup, variable=bridge, text="Use Windows loopback bridge for a local WSL worker").grid(
-            row=9, column=1, sticky="w", pady=6)
+            row=next_row, column=1, sticky="w", pady=6)
+        next_row += 1
 
     def view_credential():
         try:
@@ -216,7 +230,9 @@ def main():
                         command=lambda: entry.configure(show="" if reveal.get() else "*")).pack(anchor="w", pady=8)
         dialog.credential = value
 
-    ttk.Button(setup, text="View credential", command=view_credential).grid(row=10, column=1, sticky="w", pady=7)
+    ttk.Button(setup, text="View credential", command=view_credential).grid(row=next_row, column=1, sticky="w", pady=7)
+    ttk.Button(setup, text="Trusted update key", command=lambda: configure_key(window)).grid(
+        row=next_row + 1, column=1, sticky="w", pady=7)
     _, make_text, *_ = dark_theme(window)
     health = tk.StringVar(value="No worker sample yet")
     best = tk.StringVar(value="No verified optimization results yet")
@@ -252,6 +268,10 @@ def main():
             return
         values = {key: value.get().strip() for key, value in variables.items()}
         values["bridge"] = bridge.get()
+        if values["mode"] == "Custom" and not messagebox.askyesno(
+                "Run local evaluator", "Run the command configured in this evaluator file on this machine?",
+                parent=window):
+            return
         starting = True
         status.set("Starting worker…")
         start_button.state(["disabled"])
@@ -260,7 +280,7 @@ def main():
             try:
                 write(settings, values)
                 replies.put((launch_worker(values, home, uuid.uuid4().hex[:12]), None))
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 replies.put((None, str(exc)))
 
         threading.Thread(target=launch, daemon=True).start()
@@ -286,7 +306,14 @@ def main():
     start_button = ttk.Button(buttons, text="Start worker", command=start, style="Primary.TButton")
     start_button.pack(side="left")
     ttk.Button(buttons, text="Stop worker", command=stop).pack(side="left", padx=8)
-    ttk.Button(buttons, text="Check for updates", command=lambda: check_updates(window, "worker")).pack(side="left")
+    update = ttk.Button(buttons, text="Check for updates",
+                        command=lambda: check_updates(window, "worker", lambda: not starting and
+                                                      (not running or running[0].poll() is not None) and
+                                                      data_outside_installation(variables["state"].get(),
+                                                                               variables["credential"].get(),
+                                                                               variables["evaluator"].get())))
+    update.pack(side="left")
+    watch_updates(window, "worker", update)
     ttk.Button(buttons, text="Release feed", command=lambda: configure_feed(window)).pack(side="left", padx=8)
     ttk.Label(buttons, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
 
@@ -364,6 +391,7 @@ def main():
         assert "20%" in format_test
         window.after(300, window.destroy)
     refresh()
+    mark_ready()
     window.mainloop()
 
 

@@ -1,0 +1,12 @@
+{
+  "params": {"value": 5},
+  "settings": {"target": 3, "fixture": "square-v1"},
+  "threads": 1,
+  "timeout_seconds": 10,
+  "memory_mb": 64,
+  "disk_mb": 64,
+  "exact_metrics": {"squared": 25},
+  "metric_bounds": {"error": {"min": 2, "max": 2}},
+  "result_fields": {"fixture": "square-v1"},
+  "require_artifact": false
+}

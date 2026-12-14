@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class Store:
-    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None, policy=None):
+    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None, policy=None, timing=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_path = Path(workers_path).resolve() if workers_path is not None else None
@@ -59,7 +59,9 @@ class Store:
         self.campaign = campaign
         self.policy = policy
         self.clock = clock
-        self.lease_seconds = lease_seconds
+        self.timing = timing
+        self.lease_seconds = timing["lease_seconds"] if timing else lease_seconds
+        self.offline_seconds = timing["offline_seconds"] if timing else 15
         spec = campaign.get("qualification")
         self.baseline = fingerprint([campaign["adapter"], spec]) if spec else ""
         self.candidates = [(fingerprint(params), params) for params in bounds(campaign)]
@@ -197,7 +199,7 @@ class Store:
             if previous and previous["status"] in {"queued", "running"}:
                 raise ValueError("This device already has a qualification queued or running")
             cursor = db.execute(f"INSERT INTO {schema}.trials(key,params,phase,status) VALUES (?,?,'qualify','queued')",
-                                ("qualification:" + secrets.token_hex(16), encode(spec["params"])))
+                                ("qualification:" + secrets.token_hex(16), encode(spec.get("params", {}))))
             trial = cursor.lastrowid
             db.execute(f"INSERT INTO {schema}.qualifications(trial,device,baseline) VALUES (?,?,?)",
                        (trial, device, self.baseline))
@@ -266,21 +268,26 @@ class Store:
                            (now + self.lease_seconds, lease))
             cancel = sorted(set(leases) - active.keys())
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
+            if self.timing:
+                reply["timing"] = self.timing
             spec = self.campaign.get("qualification")
             qualification = self.latest_qualification(db, device) if spec else None
+            testing = qualification is not None and qualification["status"] == "queued"
+            limits_config = self.campaign | spec if testing else self.campaign
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
             if (cancel or "workers" in active.values() or len(active) >= slots or
                 self.campaign["adapter"] not in health.get("adapters", []) or
-                health.get("memory_free_mb", 0) < self.campaign["memory_mb"] or
-                health.get("disk_free_mb", 0) < self.campaign["disk_mb"] or
-                health.get("gpu_free_mb", 0) < self.campaign.get("gpu_memory_mb", 0)):
+                health.get("memory_free_mb", 0) < limits_config["memory_mb"] or
+                health.get("disk_free_mb", 0) < limits_config["disk_mb"] or
+                health.get("gpu_free_mb", 0) < limits_config.get("gpu_memory_mb", 0)):
                 return reply
-            if qualification and qualification["status"] == "queued":
-                if not active and int(health.get("threads", 1)) >= spec["threads"]:
+            if testing:
+                threads = spec.get("threads", 1)
+                if not active and int(health.get("threads", 1)) >= threads:
                     trial = {"id": qualification["id"], "params": json.loads(qualification["params"]),
                              "phase": "qualify"}
-                    reply["offer"] = self.assign(db, device, trial, 1, spec["threads"], now)
+                    reply["offer"] = self.assign(db, device, trial, 1, threads, now)
                 return reply
             if spec and (not qualification or qualification["status"] != "passed"):
                 return reply
@@ -351,7 +358,9 @@ class Store:
                      objectives=self.campaign["objectives"], campaign=fingerprint(self.campaign),
                      timeout=self.duration(trial["phase"]))
         if qualify:
-            offer.update(phase="verify", qualification=True, settings=self.campaign["qualification"]["settings"])
+            spec = self.campaign["qualification"]
+            offer.update(phase="verify", qualification=True, settings=spec.get("settings", {}),
+                         timeout=spec.get("timeout_seconds", offer["timeout"]))
         elif "settings" in self.campaign:
             offer["settings"] = self.campaign["settings"]
         return offer
@@ -367,15 +376,30 @@ class Store:
         for key, expected in spec.get("result_fields", {}).items():
             if result.get(key) != expected:
                 errors.append(f"{key} does not match the qualification specification")
-        for key, expected in (spec["exact_metrics"] | spec["relative_metrics"]).items():
+        exact = spec.get("exact_metrics", {})
+        relative = spec.get("relative_metrics", {})
+        bounds = spec.get("metric_bounds", {})
+        for key in sorted(exact.keys() | relative.keys() | bounds.keys()):
             actual = metrics.get(key)
-            matches = type(actual) in (int, float) and math.isfinite(actual)
-            if matches:
-                matches = (actual == expected if key in spec["exact_metrics"] else
-                           abs(actual / expected - 1) <= spec["tolerance"])
-            comparisons[key] = {"expected": expected, "actual": actual, "matched": matches}
+            numeric = type(actual) in (int, float) and math.isfinite(actual)
+            expectations = {}
+            matches = key in metrics
+            if key in exact:
+                expected = exact[key]
+                matches &= actual == expected and (type(actual) is type(expected) or
+                                                     (numeric and type(expected) in (int, float)))
+                expectations["exact"] = expected
+            if key in relative:
+                expected = relative[key]
+                matches &= numeric and abs(actual / expected - 1) <= spec.get("tolerance", .001)
+                expectations["relative"] = expected
+            if key in bounds:
+                limit = bounds[key]
+                matches &= numeric and limit.get("min", -math.inf) <= actual <= limit.get("max", math.inf)
+                expectations.update(limit)
+            comparisons[key] = {"expected": expectations, "actual": actual, "matched": matches}
             if not matches:
-                errors.append(f"{key}: expected {expected}, got {actual}")
+                errors.append(f"{key}: expected {expectations}, got {actual}")
         return {"matched": not errors, "metrics": comparisons, "errors": errors}
 
     def upload(self, device, lease, kind, offset, data):
@@ -424,12 +448,14 @@ class Store:
             qualification = row["phase"] == "qualify"
             if status == "passed":
                 try:
+                    spec = json.loads(row["spec"]) if qualification and row["spec"] else None
                     if not qualification:
                         values = vector(self.campaign, result.get("metrics", {}))
                     verify = row["phase"] != "screen"
                     if verify and result.get("validated") is not True:
                         raise ValueError("Verification evidence is missing")
-                    if verify and (qualification or self.campaign.get("require_artifact")):
+                    needs_artifact = spec.get("require_artifact", True) if spec else self.campaign.get("require_artifact")
+                    if verify and needs_artifact:
                         digest = hashlib.sha256()
                         for part in db.execute(f"""SELECT data FROM {schema}.chunks WHERE attempt=? AND
                                                   kind='artifact' ORDER BY offset""", (lease,)):
@@ -439,9 +465,9 @@ class Store:
                         db.execute(f"UPDATE {schema}.attempts SET artifact_sha=? WHERE id=?",
                                    (digest.hexdigest(), lease))
                     if qualification:
-                        if not row["spec"]:
+                        if not spec:
                             raise ValueError("Qualification specification is unavailable")
-                        comparison = self.check_qualification(result, json.loads(row["spec"]))
+                        comparison = self.check_qualification(result, spec)
                         result = dict(result, comparison=comparison)
                         if not comparison["matched"]:
                             raise ValueError("; ".join(comparison["errors"]))

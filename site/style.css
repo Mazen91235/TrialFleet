@@ -22,6 +22,7 @@ a:hover { color: white; }
 nav, footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 nav { min-height: 72px; }
 nav a { text-decoration: none; font-size: .95rem; }
+.nav-links { display: flex; gap: clamp(12px, 3vw, 30px); align-items: center; }
 .brand { color: var(--text); font-weight: 700; display: flex; align-items: center; gap: 10px; }
 .brand-mark { color: var(--accent); font-size: 1.65rem; line-height: 1; }
 .hero { display: grid; grid-template-columns: 1.34fr 1fr; gap: clamp(32px, 6vw, 84px); align-items: start; padding-block: clamp(54px, 9vw, 115px) 64px; }
@@ -51,6 +52,7 @@ footer { border-top: 1px solid var(--line); padding-block: 23px; color: var(--mu
 .download-page > p { margin: 12px 0 26px; }
 .platform-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .platform-group { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.resources { align-items: start; margin-top: 30px; }
 .platform-group > h2 { font-size: 1.1rem; padding: 17px 24px; }
 .install { max-width: 42rem; margin-top: 42px; }
 .install p { margin-top: 14px; }

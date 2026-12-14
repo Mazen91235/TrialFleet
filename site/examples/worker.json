@@ -1,0 +1,4 @@
+{
+  "adapter": "example",
+  "argv": ["python", "/replace/with/absolute/path/to/evaluator.py"]
+}

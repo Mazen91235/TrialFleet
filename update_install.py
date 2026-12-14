@@ -1,0 +1,205 @@
+"""Stage a verified archive and hand off an installation to the external helper."""
+import hashlib
+import json
+import os
+import posixpath
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from desktop_runtime import FROZEN, state_home, worker_command
+from worker import stamp
+
+MAX_ARCHIVE = 1_073_741_824
+MAX_EXTRACTED = 2_147_483_648
+MAX_FILES = 20000
+
+
+def native_name(app):
+    if app not in {"coordinator", "worker"}:
+        raise ValueError("Unknown update product")
+    return f"ppa-{app}"
+
+
+def executable_name(name):
+    return name + (".exe" if os.name == "nt" else "")
+
+
+def checked_path(name, root):
+    raw = name.rstrip("/")
+    path = PurePosixPath(raw)
+    if (not raw or path.is_absolute() or not path.parts or path.parts[0] != root or
+            any(part in {"", ".", ".."} for part in raw.split("/")) or "\\" in raw or
+            any(":" in part or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                for part in path.parts)):
+        raise ValueError(f"Invalid update archive path: {name}")
+    return path
+
+
+def extract_update(archive, destination, root, windows):
+    total = 0
+    seen = set()
+
+    def account(name, size):
+        nonlocal total
+        path = checked_path(name, root)
+        key = str(path).casefold() if windows else str(path)
+        total += size
+        if total > MAX_EXTRACTED or len(seen) >= MAX_FILES or key in seen:
+            raise ValueError("Update archive exceeds its limits or contains a duplicate path")
+        seen.add(key)
+        return path
+
+    if windows:
+        with zipfile.ZipFile(archive) as package:
+            for member in package.infolist():
+                path = account(member.filename, member.file_size)
+                mode = member.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise ValueError("Windows update archives cannot contain symlinks")
+                target = destination.joinpath(*path.parts)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with package.open(member) as source, target.open("xb") as file:
+                        shutil.copyfileobj(source, file)
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            for member in package:
+                path = account(member.name, member.size)
+                if member.issym():
+                    checked_path(posixpath.normpath(posixpath.join(str(path.parent), member.linkname)), root)
+                elif not (member.isreg() or member.isdir()):
+                    raise ValueError("Unsupported archive member")
+                package.extract(member, destination, filter="data")
+
+
+def download_package(update, archive, open_url):
+    if update.size is None or not 0 < update.size <= MAX_ARCHIVE:
+        raise ValueError("The signed update must declare a valid archive size")
+    digest = hashlib.sha256()
+    total = 0
+    with open_url(update.url, timeout=30) as response, archive.open("xb") as file:
+        if "text/html" in response.headers.get("Content-Type", "").lower():
+            raise ValueError("The download link returned a preview, sign-in, or confirmation page")
+        for chunk in iter(lambda: response.read(1024 * 1024), b""):
+            total += len(chunk)
+            if total > update.size:
+                raise ValueError("The downloaded package is larger than its signed size")
+            file.write(chunk)
+            digest.update(chunk)
+    if total != update.size or digest.hexdigest() != update.digest.lower():
+        raise ValueError("The downloaded package did not match the signed size and SHA-256")
+
+
+def stage_package(update, app, installation, open_url, windows):
+    root = native_name(app)
+    if installation.name != root:
+        raise ValueError(f"Extract the complete {root} folder before using in-app installation")
+    stage = Path(tempfile.mkdtemp(prefix=f".{root}-update-", dir=installation.parent))
+    try:
+        archive = stage / "package"
+        download_package(update, archive, open_url)
+        extract_update(archive, stage / "incoming", root, windows)
+        package = stage / "incoming" / root
+        exe = package / (root + (".exe" if windows else ""))
+        if not exe.is_file() or (package / "_internal" / "VERSION").read_text(encoding="utf-8").strip() != update.version:
+            raise ValueError("This archive is not the expected app and version")
+        archive.unlink()
+        return stage
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def handoff(stage, app):
+    if not FROZEN:
+        raise RuntimeError("Install updates from the packaged desktop app")
+    identity = stamp(os.getpid())
+    if not identity:
+        raise RuntimeError("Could not identify the running app to shut down safely")
+    helper_source = Path(worker_command()[0]).parent
+    helper_dir = stage / "helper"
+    shutil.copytree(helper_source, helper_dir, symlinks=True)
+    helper = helper_dir / executable_name("worker-engine")
+    options = detached()
+    log = state_home() / "last-update.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("w", encoding="utf-8") as file:
+        subprocess.Popen([str(helper), "update", str(stage), app, str(os.getpid()), identity],
+                         cwd=stage, stdout=file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **options)
+
+
+def detached():
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    if os.name == "nt":
+        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, "env": env}
+    return {"start_new_session": True, "env": env}
+
+
+def mark_ready():
+    if ready := os.environ.pop("PPA_UPDATE_READY", None):
+        Path(ready).touch()
+
+
+def launch_installed(executable, ready=None):
+    options = detached()
+    if ready is not None:
+        options["env"]["PPA_UPDATE_READY"] = str(ready)
+    return subprocess.Popen([str(executable)], cwd=executable.parent, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+
+
+def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
+    name = native_name(app)
+    current = stage.parent / name
+    incoming = stage / "incoming" / name
+    previous = stage / "previous"
+    executable = current / executable_name(name)
+    ready = stage / "started"
+    started = None
+    moved = False
+    try:
+        current.rename(previous)
+        moved = True
+        incoming.rename(current)
+        started = launch(executable, ready)
+        until = time.monotonic() + startup_timeout
+        while not ready.exists():
+            if started.poll() is not None or time.monotonic() >= until:
+                raise RuntimeError("The updated app did not start")
+            time.sleep(.1)
+    except Exception:
+        if started is not None and started.poll() is None:
+            started.terminate()
+            started.wait(timeout=8)
+        if moved:
+            if current.exists():
+                current.rename(stage / "failed")
+            previous.rename(current)
+        if executable.is_file():
+            launch(executable)
+        raise
+    # The helper itself remains in staging on Windows. Keep the prior release for recovery.
+    (stage / "result.json").write_text(json.dumps({"installed": True, "previous": str(previous)}),
+                                       encoding="utf-8")
+
+
+def run_update(stage, app, pid, identity):
+    stage = Path(stage).resolve()
+    if not stage.name.startswith(f".{native_name(app)}-update-"):
+        raise ValueError("Invalid staging directory")
+    until = time.monotonic() + 40
+    while stamp(int(pid)) == identity:
+        if time.monotonic() >= until:
+            raise RuntimeError("The old app is still running")
+        time.sleep(.15)
+    swap_installation(stage, app)
+    print(f"Update installed. Previous files are in {stage / 'previous'}.")

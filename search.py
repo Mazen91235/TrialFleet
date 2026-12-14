@@ -15,7 +15,43 @@ def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
-def load_campaign(path):
+def load_qualification(spec, base):
+    if isinstance(spec, str):
+        spec = json.loads((base / spec).read_text(encoding="utf-8"))
+    if not isinstance(spec, dict):
+        raise ValueError("A worker test must be a JSON object")
+    exact = spec.get("exact_metrics", {})
+    relative = spec.get("relative_metrics", {})
+    bounds = spec.get("metric_bounds", {})
+    if (not all(isinstance(mapping, dict) for mapping in (exact, relative, bounds)) or
+            not (exact or relative or bounds or spec.get("result_fields"))):
+        raise ValueError("A worker test needs at least one metric or result-field check")
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value == 0
+           for value in relative.values()):
+        raise ValueError("Relative metrics need nonzero finite reference values")
+    tolerance = spec.get("tolerance", .001)
+    if type(tolerance) not in (int, float) or not 0 < tolerance < 1:
+        raise ValueError("Expected a relative tolerance between 0 and 1")
+    for limits in bounds.values():
+        if (not isinstance(limits, dict) or not limits or limits.keys() - {"min", "max"} or
+                any(type(value) not in (int, float) or not math.isfinite(value) for value in limits.values()) or
+                limits.get("min", -math.inf) > limits.get("max", math.inf)):
+            raise ValueError("Each metric bound needs a finite minimum, maximum, or both")
+    for key in ("params", "settings", "result_fields"):
+        if not isinstance(spec.get(key, {}), dict):
+            raise ValueError(f"Worker test {key} must be a JSON object")
+    for key in ("threads", "timeout_seconds", "memory_mb", "disk_mb", "gpu_memory_mb"):
+        if key in spec and (type(spec[key]) is not int or spec[key] < (0 if key == "gpu_memory_mb" else 1)):
+            raise ValueError(f"Invalid worker test {key}")
+    if not 1 <= spec.get("threads", 1) <= 32:
+        raise ValueError("Worker test threads must be between 1 and 32")
+    if "require_artifact" in spec and type(spec["require_artifact"]) is not bool:
+        raise ValueError("Worker test require_artifact must be true or false")
+    # Preserve the exact shape of existing specifications for stable qualification IDs.
+    return spec
+
+
+def load_campaign(path, qualification_override=None):
     from pathlib import Path
     path = Path(path)
     campaign = json.loads(path.read_text(encoding="utf-8"))
@@ -44,16 +80,11 @@ def load_campaign(path):
     campaign.setdefault("verify_seconds", campaign["seconds"])
     if campaign["verify_seconds"] < 1 or (campaign.get("screen") and campaign["budget"] < 2):
         raise ValueError("Screening requires a positive verification duration and budget of at least two")
-    if "qualification" in campaign:
-        spec = campaign["qualification"]
-        if isinstance(spec, str):
-            spec = json.loads((path.parent / spec).read_text(encoding="utf-8"))
-        if (not spec["params"] or not spec["exact_metrics"] or not spec["relative_metrics"] or
-                any(not math.isfinite(value) or value <= 0 for value in spec["relative_metrics"].values()) or
-                not 0 < spec["tolerance"] < 1 or type(spec["threads"]) is not int or
-                not 1 <= spec["threads"] <= 32):
-            raise ValueError("Invalid worker qualification specification")
-        campaign["qualification"] = spec
+    if qualification_override:
+        override = Path(qualification_override).resolve()
+        campaign["qualification"] = load_qualification(override.name, override.parent)
+    elif "qualification" in campaign:
+        campaign["qualification"] = load_qualification(campaign["qualification"], path.parent)
     return campaign
 
 
