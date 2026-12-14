@@ -115,6 +115,17 @@ def place_window(window, rect):
     window.geometry(f"{rect.width}x{rect.height}+{rect.x}+{rect.y}")
 
 
+def center_dialog(dialog, parent):
+    """Center the mapped dialog frame over its parent and keep it on that monitor."""
+    dialog.update_idletasks()
+    area = work_area(parent)
+    owner = bounds(parent, frame=True)
+    frame = bounds(dialog, frame=True)
+    centered = Rect(owner.x + (owner.width - frame.width) // 2,
+                    owner.y + (owner.height - frame.height) // 2, frame.width, frame.height)
+    place_window(dialog, area.fit(centered))
+
+
 def size_window(window, size, minimum):
     area = work_area(window)
     # Leave space for window decorations until the mapped frame can be measured.

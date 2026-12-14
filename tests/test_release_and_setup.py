@@ -10,13 +10,14 @@ import zipfile
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from desktop_updates import Update, open_url, release_candidate
 from release_keys import generate_key_pair, sign_release
 from runtime_config import validate_timing
 from search import load_campaign
 from store import Store
-from update_install import stage_package, swap_installation
+from update_install import rename_installation, stage_package, swap_installation
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,6 +80,29 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((stage / "result.json").is_file())
         self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
 
+    def test_incoming_folder_locked_by_reader(self):
+        release = release_candidate(self.publish("0.3.0"), "worker", "0.2.0", "windows-x64", self.public)
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+        incoming = stage / "incoming" / "trialfleet-worker"
+        denied = PermissionError("Windows access denied")
+        denied.winerror = 5
+
+        def rename(source, target):
+            if source == incoming:
+                raise denied
+            source.rename(target)
+
+        def started(executable, ready):
+            self.assertEqual(executable.read_bytes(), b"new application")
+            self.assertEqual((executable.parent / "_internal" / "VERSION").read_text(), "0.3.0")
+            ready.touch()
+
+        with patch("update_install.rename_installation", side_effect=rename):
+            swap_installation(stage, "worker", launch=started)
+        self.assertTrue((stage / "result.json").is_file())
+        self.assertTrue((stage / "previous" / "old.txt").is_file())
+        self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+
     def test_feed_behind_redirects_like_github_releases(self):
         self.publish("0.3.0")
         storage = self.site / "storage"
@@ -139,14 +163,24 @@ class ReleaseTests(unittest.TestCase):
             def poll(self):
                 return 1
 
-        def launch(executable, ready=None):
+        def launch(executable, ready=None, *, failure=None):
             if ready:
                 return Failed()
             self.assertEqual(executable.read_bytes(), b"old executable")
+            self.assertIn("The updated app did not start", failure)
 
         with self.assertRaisesRegex(RuntimeError, "did not start"):
             swap_installation(stage, "worker", launch=launch)
         self.assertEqual((self.installation / "old.txt").read_text(), "old app")
+
+
+class RenameTests(unittest.TestCase):
+    def test_retries_windows_access_denied(self):
+        denied = PermissionError("Windows access denied")
+        denied.winerror = 5
+        with patch.object(Path, "rename", side_effect=[denied, None]) as rename, patch("update_install.time.sleep"):
+            rename_installation(Path("incoming"), Path("current"))
+        self.assertEqual(rename.call_count, 2)
 
 
 class GenericSetupTests(unittest.TestCase):

@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from desktop_geometry import center_dialog
 from desktop_runtime import FROZEN, ROOT, state_home
 from release_keys import verify_release
 from update_install import handoff, stage_package
@@ -173,6 +174,7 @@ def install_update(parent, product, result, on_failure=None):
     bar = ttk.Progressbar(progress, mode="indeterminate", length=320)
     bar.pack(padx=18, pady=(0, 18))
     bar.start(100)
+    center_dialog(progress, parent)
     outcomes = Queue()
 
     def prepare():
@@ -214,6 +216,7 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
     from queue import Empty, Queue
     from tkinter import Toplevel, messagebox, ttk
 
+    failure = os.environ.pop("TRIALFLEET_UPDATE_FAILURE", "")
     feed, key = saved_feed(), trusted_key()
     if not (FROZEN and feed and key):
         then()
@@ -233,6 +236,8 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
             parent.after(150, ask)
             return
         if not result:
+            if failure:
+                messagebox.showerror("Update failed", failure, parent=parent)
             then()
             return
         if not data_outside_installation(*data_paths()):
@@ -252,6 +257,8 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
             f"You have version {VERSION}. Everyone on a team must use the same version, so this update is "
             "required. It downloads, checks its signature and restarts the app. Your campaigns, results and "
             "workers are kept.")).pack(anchor="w", pady=(8, 16))
+        if failure:
+            ttk.Label(panel, wraplength=420, justify="left", text=failure).pack(anchor="w", pady=(0, 16))
         row = ttk.Frame(panel)
         row.pack(fill="x")
 
@@ -262,6 +269,7 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
         ttk.Button(row, text="Update now", style="Primary.TButton", command=update).pack(side="left")
         ttk.Button(row, text="Quit", command=parent.destroy).pack(side="left", padx=8)
         dialog.protocol("WM_DELETE_WINDOW", parent.destroy)
+        center_dialog(dialog, parent)
         dialog.grab_set()
         dialog.focus_set()
 

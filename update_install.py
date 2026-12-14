@@ -19,6 +19,7 @@ from worker import stamp
 MAX_ARCHIVE = 1_073_741_824
 MAX_EXTRACTED = 2_147_483_648
 MAX_FILES = 20000
+WINDOWS_RENAME_DENIED = {5, 32, 33}
 
 
 def native_name(app):
@@ -155,12 +156,53 @@ def mark_ready():
         Path(ready).touch()
 
 
-def launch_installed(executable, ready=None):
+def launch_installed(executable, ready=None, *, failure=None):
     options = detached()
     if ready is not None:
         options["env"]["TRIALFLEET_UPDATE_READY"] = str(ready)
+    if failure:
+        options["env"]["TRIALFLEET_UPDATE_FAILURE"] = failure
     return subprocess.Popen([str(executable)], cwd=executable.parent, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+
+
+def rename_installation(source, target):
+    # On Windows a scanner or another process can briefly hold a just-extracted file open.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            source.rename(target)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in WINDOWS_RENAME_DENIED or time.monotonic() >= deadline:
+                raise
+            time.sleep(.25)
+
+
+def activate_incoming(incoming, installation, executable):
+    try:
+        rename_installation(incoming, installation)
+        return
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in WINDOWS_RENAME_DENIED:
+            raise
+        print(f"Incoming folder rename blocked (WinError {exc.winerror}). Copying the verified update.")
+
+    # A watcher can read files in the incoming bundle while preventing its directory rename.
+    # The old installation is already backed up. Publish the executable after all dependencies.
+    installation.mkdir()
+    try:
+        def skip_entry_point(folder, _names):
+            return {executable.name} if Path(folder) == incoming else set()
+
+        shutil.copytree(incoming, installation, symlinks=True, dirs_exist_ok=True, ignore=skip_entry_point)
+        temporary_exe = installation / (executable.name + ".incoming")
+        shutil.copy2(incoming / executable.name, temporary_exe)
+        temporary_exe.rename(executable)
+    except Exception:
+        # This directory only contains copies of the incoming release.
+        shutil.rmtree(installation)
+        raise
 
 
 def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
@@ -176,25 +218,29 @@ def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
     started = None
     moved = False
     try:
-        current.rename(previous)
+        rename_installation(current, previous)
         moved = True
-        incoming.rename(current)
+        activate_incoming(incoming, current, executable)
         started = launch(executable, ready)
         until = time.monotonic() + startup_timeout
         while not ready.exists():
             if started.poll() is not None or time.monotonic() >= until:
                 raise RuntimeError("The updated app did not start")
             time.sleep(.1)
-    except Exception:
+    except Exception as exc:
         if started is not None and started.poll() is None:
             started.terminate()
             started.wait(timeout=8)
         if moved:
             if current.exists():
-                current.rename(stage / "failed")
-            previous.rename(current)
+                rename_installation(current, stage / "failed")
+            rename_installation(previous, current)
         if executable.is_file():
-            launch(executable)
+            if getattr(exc, "winerror", None) in WINDOWS_RENAME_DENIED:
+                reason = "Windows blocked the installer from replacing the app folder."
+            else:
+                reason = str(exc)
+            launch(executable, failure=f"The last update failed. The previous version was restored. {reason}")
         raise
     # The helper itself remains in staging on Windows. Keep the prior release for recovery.
     (stage / "result.json").write_text(json.dumps({"installed": True, "previous": str(previous)}),
