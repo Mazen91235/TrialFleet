@@ -12,10 +12,32 @@ from dataclasses import dataclass, field
 from tkinter import ttk
 from typing import Callable
 
+from desktop_fields import reveal_widgets
+from desktop_geometry import Rect, bounds, place_window, work_area, work_areas
 from desktop_runtime import state_home
 from desktop_theme import PALETTE, font
 
 CARD_WIDTH = 400
+
+
+def card_position(area, host, target, width, height, preferred):
+    if target is None:
+        return area.fit(Rect(host.x + (host.width - width) // 2,
+                             host.y + (host.height - height) // 2, width, height))
+    gap = 14
+    middle_x = target.x + (target.width - width) // 2
+    middle_y = target.y + (target.height - height) // 2
+    spots = {"right": Rect(target.right + gap, middle_y, width, height),
+             "left": Rect(target.x - gap - width, middle_y, width, height),
+             "below": Rect(middle_x, target.bottom + gap, width, height),
+             "above": Rect(middle_x, target.y - gap - height, width, height)}
+    order = dict.fromkeys((preferred, "right", "below", "left", "above"))
+    for limit in (host.intersect(area), area):
+        if limit:
+            for side in order:
+                if limit.contains(spots[side]):
+                    return spots[side]
+    return area.fit(spots[preferred])
 
 
 @dataclass
@@ -108,6 +130,8 @@ class Tour:
         self.shades = []
         self.card = None
         self.active = False
+        self.pending = None
+        self.bindings = {}
 
     # Lifecycle -------------------------------------------------------------------------------------------
     def start(self, index=0):
@@ -132,27 +156,31 @@ class Tour:
         self.card = tk.Toplevel(self.window, bg=c["border"])
         self.card.title("TrialFleet tour")
         self.card.overrideredirect(True)
+        self.card.withdraw()
         self.build_card()
-        for widget in (self.card, self.window):
-            widget.bind("<Right>", self.on_next, add="+")
-            widget.bind("<Left>", self.on_back, add="+")
-            widget.bind("<Escape>", self.on_close, add="+")
-        self.watch = self.window.bind("<Configure>", lambda _event: self.place(), add="+")
-        self.window.bind("<Unmap>", lambda _event: self.hide_all(), add="+")
-        self.window.bind("<Map>", lambda _event: self.place(), add="+")
+        for sequence, command in (("<Right>", self.on_next), ("<Left>", self.on_back),
+                                  ("<Escape>", self.on_close)):
+            self.card.bind(sequence, command, add="+")
+            self.bindings[sequence] = self.window.bind(sequence, command, add="+")
+        for sequence in ("<Configure>", "<Unmap>", "<Map>"):
+            self.bindings[sequence] = self.window.bind(sequence, self.window_changed, add="+")
         self.show(index)
 
     def close(self):
         if not self.active:
             return
         self.active = False
+        if self.pending is not None:
+            self.window.after_cancel(self.pending)
+            self.pending = None
         mark_seen(self.key)
         for widget in (*self.shades, *self.ring, self.card):
             if widget is not None and widget.winfo_exists():
                 widget.destroy()
         self.shades, self.ring, self.card = [], [], None
-        for sequence in ("<Right>", "<Left>", "<Escape>"):
-            self.window.unbind(sequence)
+        for sequence, handler in self.bindings.items():
+            self.window.unbind(sequence, handler)
+        self.bindings.clear()
         if self.window.winfo_exists():
             self.window.focus_force()
 
@@ -190,7 +218,8 @@ class Tour:
         self.title = tk.Label(inner, bg=c["panel"], fg=c["ink"], font=font(14, "bold"), justify="left",
                               anchor="w", wraplength=CARD_WIDTH - 40)
         self.title.pack(fill="x", pady=(8, 6))
-        self.body = tk.Text(inner, bg=c["panel"], fg="#c9d4e5", font=font(10), wrap="word", relief="flat",
+        self.body_panel = tk.Frame(inner, bg=c["panel"])
+        self.body = tk.Text(self.body_panel, bg=c["panel"], fg="#c9d4e5", font=font(10), wrap="word", relief="flat",
                             borderwidth=0, highlightthickness=0, width=40, height=4, cursor="arrow",
                             spacing1=1, spacing3=2)
         self.body.tag_configure("bold", font=font(10, "bold"), foreground=c["ink"])
@@ -200,12 +229,15 @@ class Tour:
         self.body.tag_configure("gap", spacing1=6)
         # Text widths are in characters: fit the card's inner width (card minus 2 × 20 px padding).
         self.body.configure(width=max(20, (CARD_WIDTH - 44) // tkfont.Font(font=font(10)).measure("0")))
-        self.body.pack(anchor="w")
+        self.body_scroll = ttk.Scrollbar(self.body_panel, command=self.body.yview)
+        self.body.configure(yscrollcommand=self.body_scroll.set)
+        self.body.pack(side="left", fill="both", expand=True)
         self.progress = tk.Canvas(inner, height=3, bg=c["field"], highlightthickness=0, borderwidth=0)
-        self.progress.pack(fill="x", pady=(12, 10))
         self.bar = self.progress.create_rectangle(0, 0, 0, 3, fill=c["accent"], width=0)
         foot = tk.Frame(inner, bg=c["panel"])
-        foot.pack(fill="x")
+        foot.pack(side="bottom", fill="x")
+        self.progress.pack(side="bottom", fill="x", pady=(12, 10))
+        self.body_panel.pack(fill="both", expand=True)
         self.skip = tk.Label(foot, bg=c["panel"], fg=c["muted"], font=font(9), cursor="hand2")
         self.skip.pack(side="left")
         self.skip.bind("<Button-1>", self.on_close)
@@ -238,6 +270,7 @@ class Tour:
         self.count.configure(text=f"Step {index + 1} of {count}")
         self.title.configure(text=step.title)
         render_body(self.body, step.body() if callable(step.body) else step.body)
+        self.body.yview_moveto(0)
         self.skip.configure(text="" if last else ("Skip tour" if index == 0 else "End tour"))
         self.next_button.configure(text=step.next_label or ("Finish" if last else "Next  →"))
         self.action_button.pack_forget()
@@ -251,26 +284,50 @@ class Tour:
         elif index:
             self.back_button.pack(side="right", padx=(0, 8))
         self.window.update_idletasks()
+        reveal_widgets(self.targets(step))
+        self.window.update_idletasks()
         self.place()
         self.card.focus_force()
 
     # Geometry --------------------------------------------------------------------------------------------
-    def target_box(self, step):
+    def targets(self, step):
         if not step.target:
-            return None
+            return []
         try:
             found = step.target()
         except (tk.TclError, AttributeError, KeyError):
+            return []
+        return [widget for widget in (found if isinstance(found, (list, tuple)) else [found])
+                if widget is not None and widget.winfo_exists() and widget.winfo_ismapped()]
+
+    def target_box(self, step):
+        regions = []
+        for widget in self.targets(step):
+            region = bounds(widget)
+            container = widget.master
+            while container is not None and region:
+                if hasattr(container, "scroll_canvas"):
+                    region = region.intersect(bounds(container.scroll_canvas))
+                container = container.master
+            if region:
+                regions.append(region)
+        if not regions:
             return None
-        widgets = [widget for widget in (found if isinstance(found, (list, tuple)) else [found])
-                   if widget is not None and widget.winfo_exists() and widget.winfo_ismapped()]
-        if not widgets:
-            return None
-        left = min(widget.winfo_rootx() for widget in widgets)
-        top = min(widget.winfo_rooty() for widget in widgets)
-        right = max(widget.winfo_rootx() + widget.winfo_width() for widget in widgets)
-        bottom = max(widget.winfo_rooty() + widget.winfo_height() for widget in widgets)
-        return left - step.pad, top - step.pad, right + step.pad, bottom + step.pad
+        left, top = min(rect.x for rect in regions), min(rect.y for rect in regions)
+        right, bottom = max(rect.right for rect in regions), max(rect.bottom for rect in regions)
+        return Rect(left - step.pad, top - step.pad, right - left + 2 * step.pad, bottom - top + 2 * step.pad)
+
+    def window_changed(self, event):
+        if event.widget != self.window:
+            return
+        if event.type == tk.EventType.Unmap:
+            self.hide_all()
+        elif self.pending is None:
+            self.pending = self.window.after_idle(self.reposition)
+
+    def reposition(self):
+        self.pending = None
+        self.place()
 
     def hide_all(self):
         for widget in (*self.shades, *self.ring, self.card):
@@ -281,55 +338,55 @@ class Tour:
         if not self.active or not self.card or not self.window.winfo_ismapped():
             return
         step = self.steps[self.index]
-        wx, wy = self.window.winfo_rootx(), self.window.winfo_rooty()
-        ww, wh = self.window.winfo_width(), self.window.winfo_height()
-        box = self.target_box(step)
+        work = work_area(self.window)
+        client = bounds(self.window)
+        host = client.intersect(work) or work.fit(client)
+        target = self.target_box(step)
+        box = target.intersect(host) if target else None
         if box:
-            left, top, right, bottom = (max(wx, box[0]), max(wy, box[1]), min(wx + ww, box[2]), min(wy + wh, box[3]))
+            left, top, right, bottom = box.x, box.y, box.right, box.bottom
         else:
             left = top = right = bottom = None
         if box is None:
-            regions = [(wx, wy, ww, wh), None, None, None]
+            regions = [host, None, None, None]
             ring = [None] * 4
         else:
-            regions = [(wx, wy, ww, top - wy), (wx, bottom, ww, wy + wh - bottom),
-                       (wx, top, left - wx, bottom - top), (right, top, wx + ww - right, bottom - top)]
-            ring = [(left - 2, top - 2, right - left + 4, 2), (left - 2, bottom, right - left + 4, 2),
-                    (left - 2, top, 2, bottom - top), (right, top, 2, bottom - top)]
+            regions = [Rect(host.x, host.y, host.width, top - host.y),
+                       Rect(host.x, bottom, host.width, host.bottom - bottom),
+                       Rect(host.x, top, left - host.x, box.height),
+                       Rect(right, top, host.right - right, box.height)]
+            ring = [Rect(left - 2, top - 2, box.width + 4, 2), Rect(left - 2, bottom, box.width + 4, 2),
+                    Rect(left - 2, top, 2, box.height), Rect(right, top, 2, box.height)]
         for widget, region in [*zip(self.shades, regions), *zip(self.ring, ring)]:
-            if region and region[2] > 0 and region[3] > 0:
-                widget.geometry(f"{region[2]}x{region[3]}+{region[0]}+{region[1]}")
-                widget.deiconify()
+            region = region.intersect(work) if region else None
+            if region:
+                if not widget.winfo_ismapped():
+                    widget.deiconify()
+                    widget.update_idletasks()
+                place_window(widget, region)
                 widget.lift()
             else:
                 widget.withdraw()
-        # Size the body to its content, then position the card beside the target.
-        self.card.geometry(f"{CARD_WIDTH}x700")
-        self.card.deiconify()
+        area = Rect(work.x + 8, work.y + 8, max(1, work.width - 16), max(1, work.height - 16))
+        width = min(CARD_WIDTH, area.width)
+        self.title.configure(wraplength=max(1, width - 42))
+        line_height = tkfont.Font(font=font(10)).metrics("linespace") + 3
+        lines = wrapped_lines(self.body.get("1.0", "end-1c"), max(1, width - 48))
         self.card.update_idletasks()
-        self.body.configure(height=min(26, wrapped_lines(self.body.get("1.0", "end-1c"),
-                                                            self.body.winfo_reqwidth() - 6)))
-        self.card.update_idletasks()
-        height = min(self.card.winfo_reqheight(), self.window.winfo_screenheight() - 40)
-        screen_w, screen_h = self.window.winfo_screenwidth(), self.window.winfo_screenheight()
-        if box is None:
-            x, y = wx + (ww - CARD_WIDTH) // 2, wy + (wh - height) // 2
+        chrome = self.card.winfo_reqheight() - self.body_panel.winfo_reqheight()
+        height = min(area.height, chrome + lines * line_height + 6)
+        if chrome + lines * line_height + 6 > area.height:
+            if not self.body_scroll.winfo_manager():
+                self.body_scroll.pack(side="right", fill="y", before=self.body)
         else:
-            gap = 14
-            spots = {"right": (right + gap, (top + bottom - height) // 2),
-                     "left": (left - gap - CARD_WIDTH, (top + bottom - height) // 2),
-                     "below": ((left + right - CARD_WIDTH) // 2, bottom + gap),
-                     "above": ((left + right - CARD_WIDTH) // 2, top - gap - height)}
-            order = [step.side] + [side for side in ("right", "below", "left", "above") if side != step.side]
-
-            def fits(spot):
-                sx, sy = spot
-                return 0 <= sx and sx + CARD_WIDTH <= screen_w and 0 <= sy and sy + height <= screen_h
-
-            x, y = next((spots[side] for side in order if fits(spots[side])), spots["below"])
-        x = min(max(0, x), screen_w - CARD_WIDTH)
-        y = min(max(0, y), screen_h - height)
-        self.card.geometry(f"{CARD_WIDTH}x{height}+{x}+{y}")
+            self.body_scroll.pack_forget()
+        if not self.card.winfo_ismapped():
+            self.card.deiconify()
+            self.card.update_idletasks()
+        place_window(self.card, card_position(area, host, box, width, height, step.side))
+        self.card.update_idletasks()
+        if self.body.yview()[1] < 1 and not self.body_scroll.winfo_manager():
+            self.body_scroll.pack(side="right", fill="y", before=self.body)
         self.card.lift()
         width = self.progress.winfo_width() or CARD_WIDTH - 40
         self.progress.coords(self.bar, 0, 0, width * (self.index + 1) / len(self.steps), 3)
@@ -349,9 +406,36 @@ def offer(window, tour, smoke=False, delay=700):
     window.after(delay, lambda: window.winfo_exists() and not tour.active and tour.start(first))
 
 def walk_tour(tour):
-    """Show every step once and close: used by the GUI smoke tests."""
+    """Check each step, with real monitor moves when running the desktop regression."""
+    window = tour.window
+    window.update()
     tour.start()
+    if os.environ.get("TRIALFLEET_TEST_MONITORS"):
+        areas = work_areas(window)
+        assert len(areas) >= 2, "The monitor regression requires two active displays"
+        for area in areas:
+            frame = bounds(window, frame=True)
+            # Move across monitors during the same tour, deliberately overlapping the taskbar first.
+            place_window(window, Rect(area.x + 20, area.bottom - 80, frame.width, frame.height))
+            settled = tk.BooleanVar(master=window)
+            window.after(260, lambda: settled.set(True))
+            window.wait_variable(settled)
+            assert work_area(window) == area, (area, work_area(window))
+            assert area.contains(bounds(window, frame=True)), (area, bounds(window, frame=True))
+            assert area.contains(bounds(tour.card, frame=True)), (area, bounds(tour.card, frame=True))
+            check_steps(tour, area)
+            print(f"{tour.key}: {len(tour.steps)} steps passed on work area {area}", flush=True)
+    else:
+        check_steps(tour, work_area(window))
+    tour.close()
+
+
+def check_steps(tour, area):
     for index in range(len(tour.steps)):
         tour.show(index)
-        assert tour.card.winfo_reqheight() < tour.window.winfo_screenheight()
-    tour.close()
+        tour.window.update()
+        for widget in (tour.card, tour.next_button, *tour.shades, *tour.ring):
+            if widget.winfo_ismapped():
+                assert area.contains(bounds(widget)), (tour.key, index, area, bounds(widget))
+        assert tour.next_button.winfo_ismapped() and bounds(tour.card).contains(bounds(tour.next_button)), (
+            tour.key, index, bounds(tour.card), bounds(tour.next_button))

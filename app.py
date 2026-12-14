@@ -58,13 +58,13 @@ def desktop(store, args, coordinator, errors):
     from tkinter import filedialog, messagebox, ttk
 
     from desktop_fields import scrollable
+    from desktop_geometry import size_window
     from desktop_tour import Step, Tour, offer, tour_button, walk_tour
     from desktop_theme import dark_theme, stat_card
 
     window = tk.Tk()
     window.title("TrialFleet Coordinator")
-    window.geometry("1240x820")
-    window.minsize(900, 640)
+    size_window(window, (1240, 820), (800, 500))
     style, text_widget, navy, field, ink = dark_theme(window)
     outer = ttk.Frame(window, padding=(22, 18))
     outer.pack(fill="both", expand=True)
@@ -243,8 +243,7 @@ def desktop(store, args, coordinator, errors):
         dialog = tk.Toplevel(window, bg=navy)
         dialog.title(title)
         width, height = (int(part) for part in size.split("x"))
-        dialog.geometry(f"{width}x{min(height, window.winfo_screenheight() - 90)}")
-        dialog.minsize(640, 420)
+        size_window(dialog, (width, height), (580, 390))
         holder = ttk.Frame(dialog, padding=(18, 14))
         holder.pack(fill="both", expand=True)
         return dialog, holder
@@ -453,8 +452,7 @@ def desktop(store, args, coordinator, errors):
     def device_dialog():
         dialog = tk.Toplevel(window, bg=navy)
         dialog.title("Add a worker")
-        dialog.geometry("720x560")
-        dialog.minsize(560, 420)
+        size_window(dialog, (720, 560), (540, 420))
         panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill="both", expand=True)
         remote = bool(args.cert)

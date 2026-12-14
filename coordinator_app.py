@@ -6,7 +6,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 import app
-from desktop_fields import add_field, launch_window
+from desktop_fields import add_field, launch_window, scrollable
 from desktop_tour import Step, Tour, offer, tour_button, walk_tour
 from join import ensure_certificate
 from desktop_runtime import ROOT, state_home
@@ -37,10 +37,10 @@ def main():
     window, outer = launch_window("TrialFleet Coordinator", "Open a campaign and its local results database.")
     tabs = ttk.Notebook(outer)
     tabs.pack(fill="both", expand=True)
-    fields = ttk.Frame(tabs, padding=12)
-    tuning = ttk.Frame(tabs, padding=12)
-    tabs.add(fields, text="Campaign")
-    tabs.add(tuning, text="Settings")
+    campaign_tab, settings_tab = ttk.Frame(tabs), ttk.Frame(tabs)
+    tabs.add(campaign_tab, text="Campaign")
+    tabs.add(settings_tab, text="Settings")
+    fields, tuning = scrollable(campaign_tab), scrollable(settings_tab)
     fields.columnconfigure(1, weight=1)
     tuning.columnconfigure(1, weight=1)
     defaults = {"campaign": str(ROOT / "campaigns" / "mock.json"),
@@ -143,7 +143,7 @@ def main():
             "- **Workers:** this computer (for the demo), or others running the TrialFleet Worker app.\n\n"
             "To bring your own project, copy `examples/quickstart` or follow the team setup guide on the website.")),
         Step(section="Campaign", title="Campaign JSON", target=lambda: row(fields, 0), side="below",
-             before=lambda: tabs.select(fields), body=lambda: campaign_note() + (
+             before=lambda: tabs.select(campaign_tab), body=lambda: campaign_note() + (
             "\n\nIt lists the **space** (each knob's choices or range), the **objectives** (e.g. maximise "
             "accuracy, minimise time), optional **constraints**, and the **budget** of trials.")),
         Step(section="Campaign", title="Results database", target=lambda: row(fields, 1), side="below", body=(
@@ -164,12 +164,12 @@ def main():
             "over HTTPS with a certificate it makes for you. Nothing to configure.\n\n"
             "Leave it off when everything runs on this computer, like the demo. If Windows asks about network "
             "access, choose **Allow**.")),
-        Step(section="Settings", title="Connection settings", before=lambda: tabs.select(tuning),
-             target=lambda: tuning, side="below", pad=0, body=(
+        Step(section="Settings", title="Connection settings", before=lambda: tabs.select(settings_tab),
+             target=lambda: settings_tab, side="below", pad=0, body=(
             "Port, your own TLS certificate, how often workers check in and when they count as offline. "
             "The defaults suit almost everyone.\n\n"
             "Updates are automatic: the app checks at startup and asks you to update when a new version is out.")),
-        Step(section="Start", title="Open the campaign", before=lambda: tabs.select(fields),
+        Step(section="Start", title="Open the campaign", before=lambda: tabs.select(campaign_tab),
              target=lambda: open_button, side="above", next_label="Close", action=("Open campaign", start), body=(
             "This opens the **dashboard**, which has its own short tour: adding workers, starting the search "
             "and reading the results.\n\n"
@@ -180,8 +180,8 @@ def main():
     ttk.Label(actions, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
     if smoke:
         assert len(fields.grid_slaves()) >= 17 and len(tuning.grid_slaves()) >= 15
-        window.after(100, lambda: walk_tour(launcher_tour))
-        window.after(900, window.destroy)
+        walk_tour(launcher_tour)
+        window.after(100, window.destroy)
     else:
         require_latest(window, "coordinator", lambda: (variables["db"].get(), variables["workers_db"].get(),
                                                        variables["policy"].get()),

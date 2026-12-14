@@ -2,6 +2,8 @@
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from desktop_geometry import size_window
+
 
 def add_field(parent, row, label, value, mode=None):
     ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=5)
@@ -18,13 +20,12 @@ def add_field(parent, row, label, value, mode=None):
     return entry
 
 
-def launch_window(title, description):
+def launch_window(title, description, size=(900, 720)):
     from desktop_theme import dark_theme
 
     window = tk.Tk()
     window.title(title)
-    window.geometry("900x720")
-    window.minsize(700, 600)
+    size_window(window, size, (650, 440))
     dark_theme(window)
     outer = ttk.Frame(window, padding=(24, 20))
     outer.pack(fill="both", expand=True)
@@ -49,6 +50,7 @@ def scrollable(parent, padding=12):
     canvas = tk.Canvas(holder, bg=PALETTE["base"], highlightthickness=0, borderwidth=0)
     bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
     inner = ttk.Frame(canvas, padding=padding)
+    inner.scroll_canvas = canvas
     item = canvas.create_window((0, 0), window=inner, anchor="nw")
     canvas.configure(yscrollcommand=bar.set)
     canvas.pack(side="left", fill="both", expand=True)
@@ -81,3 +83,20 @@ def scrollable(parent, padding=12):
     holder.bind("<Enter>", bind_wheel)
     holder.bind("<Leave>", unbind_wheel)
     return inner
+
+
+def reveal_widgets(widgets):
+    """Scroll a tour target into its form viewport when visiting a new step."""
+    from desktop_geometry import bounds
+
+    for widget in widgets:
+        container = widget
+        while container is not None and not hasattr(container, "scroll_canvas"):
+            container = container.master
+        if container is None:
+            continue
+        canvas = container.scroll_canvas
+        view, target = bounds(canvas), bounds(widget)
+        if target.y < view.y or target.bottom > view.bottom:
+            content = bounds(container)
+            canvas.yview_moveto(max(0, (target.y - content.y - 8) / max(1, content.height)))
