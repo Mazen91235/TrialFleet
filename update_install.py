@@ -24,7 +24,7 @@ MAX_FILES = 20000
 def native_name(app):
     if app not in {"coordinator", "worker"}:
         raise ValueError("Unknown update product")
-    return f"ppa-{app}"
+    return f"trialfleet-{app}"
 
 
 def executable_name(name):
@@ -145,14 +145,14 @@ def detached():
 
 
 def mark_ready():
-    if ready := os.environ.pop("PPA_UPDATE_READY", None):
+    if ready := os.environ.pop("TRIALFLEET_UPDATE_READY", None):
         Path(ready).touch()
 
 
 def launch_installed(executable, ready=None):
     options = detached()
     if ready is not None:
-        options["env"]["PPA_UPDATE_READY"] = str(ready)
+        options["env"]["TRIALFLEET_UPDATE_READY"] = str(ready)
     return subprocess.Popen([str(executable)], cwd=executable.parent, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
 

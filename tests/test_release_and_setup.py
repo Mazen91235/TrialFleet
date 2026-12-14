@@ -29,7 +29,7 @@ class ReleaseTests(unittest.TestCase):
         self.key = self.root / "private.pem"
         self.public = self.root / "public.pem"
         generate_key_pair(self.key, self.public)
-        self.installation = self.root / "ppa-worker"
+        self.installation = self.root / "trialfleet-worker"
         self.installation.mkdir()
         (self.installation / "old.txt").write_text("old app")
         self.site = self.root / "site"
@@ -48,11 +48,11 @@ class ReleaseTests(unittest.TestCase):
     def publish(self, version, bad_path=False):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("ppa-worker/ppa-worker.exe", b"new application")
-            archive.writestr("ppa-worker/ppa-worker", b"new application")
-            archive.writestr("ppa-worker/_internal/VERSION", version)
+            archive.writestr("trialfleet-worker/trialfleet-worker.exe", b"new application")
+            archive.writestr("trialfleet-worker/trialfleet-worker", b"new application")
+            archive.writestr("trialfleet-worker/_internal/VERSION", version)
             if bad_path:
-                archive.writestr("ppa-worker/../../workers.sqlite", b"danger")
+                archive.writestr("trialfleet-worker/../../workers.sqlite", b"danger")
         payload = buffer.getvalue()
         (self.site / "package.zip").write_bytes(payload)
         record = {"version": version, "downloads": [{"app": "worker", "platform": "windows-x64",
@@ -99,7 +99,7 @@ class ReleaseTests(unittest.TestCase):
         url = self.publish("0.3.0")
         release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
         stage = stage_package(release, "worker", self.installation, open_url, windows=True)
-        exe = "ppa-worker.exe" if os.name == "nt" else "ppa-worker"
+        exe = "trialfleet-worker.exe" if os.name == "nt" else "trialfleet-worker"
         (self.installation / exe).write_bytes(b"old executable")
 
         class Failed:
@@ -120,7 +120,7 @@ class GenericSetupTests(unittest.TestCase):
     def test_test_file_override_and_settings(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
-            source = ROOT / "site/examples"
+            source = ROOT / "examples/quickstart"
             manifest = json.loads((source / "campaign.json").read_text())
             manifest["qualification"] = "missing-file.json"
             campaign_path = root / "campaign.json"

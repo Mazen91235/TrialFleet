@@ -102,7 +102,7 @@ def saved_feed():
     for path in (feed_path(), packaged):
         if path.is_file() and (value := path.read_text(encoding="utf-8").strip()):
             return value
-    return os.environ.get("PPA_UPDATE_FEED", "")
+    return os.environ.get("TRIALFLEET_UPDATE_FEED") or os.environ.get("PPA_UPDATE_FEED", "")
 
 
 def trusted_key():

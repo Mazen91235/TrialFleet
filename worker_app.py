@@ -16,7 +16,7 @@ from desktop_fields import add_field, launch_window
 from desktop_runtime import FROZEN, ROOT, hidden_window, state_home, worker_command
 from desktop_theme import dark_theme
 from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
-from search import vector
+from search import score
 from worker import read, write
 from update_install import mark_ready
 
@@ -91,7 +91,7 @@ def launch_worker(values, home, session):
             env_override = ["AGENT_PPA_REPO=" + linux_path(values["repo"])]
         else:
             env_override = []
-        command = [*wsl_base(distro), "bash", "-lc", 'exec "$@"', "ppa-worker",
+        command = [*wsl_base(distro), "bash", "-lc", 'exec "$@"', "trialfleet-worker",
                    "env", *env_override, "python3", linux_path(str(source / "worker.py")), *argv,
                    "--credential-file", linux_path(str(credential)), "--state", remote_root,
                    "--status-file", f"{remote_root}/{filename}.json", "--stop-file", f"{remote_root}/{filename}.stop"]
@@ -167,7 +167,7 @@ def best_local(rows):
                 not request.get("objectives") or request.get("campaign") != latest):
             continue
         with contextlib.suppress(ValueError):
-            contenders.append((sum(vector(request, result["metrics"])), request, result["metrics"]))
+            contenders.append((score(request, result["metrics"]), request, result["metrics"]))
     if not contenders:
         return "No verified optimization results yet"
     _, request, metrics = min(contenders, key=lambda row: row[0])
@@ -180,8 +180,8 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     settings = home / "worker-settings.json"
     saved = safe_read(settings)
-    window, outer = launch_window("PPA Worker", "Connect this machine and monitor the trials it runs.")
-    window.geometry("1000x760")
+    window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.")
+    window.geometry("1020x840")
     notebook = ttk.Notebook(outer)
     notebook.pack(fill="both", expand=True)
     setup = ttk.Frame(notebook, padding=12)

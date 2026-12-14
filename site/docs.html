@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Docs · TrialFleet</title>
+  <meta name="description" content="Adapt TrialFleet to your own project: campaign format, evaluator SDK, GPUs, worker tests and search policies.">
+  <meta name="theme-color" content="#070d19">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TrialFleet">
+  <meta property="og:title" content="Docs · TrialFleet">
+  <meta property="og:description" content="Adapt TrialFleet to your own project: campaign format, evaluator SDK, GPUs, worker tests and search policies.">
+  <meta property="og:image" content="og-image.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="og-image.jpg">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="site.js"></script>
+</head>
+<body data-page="docs">
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="glow" aria-hidden="true"></div>
+  <header class="site-header">
+    <nav class="shell" aria-label="Main navigation">
+      <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="30" height="30">TrialFleet</a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="nav-links">Menu</button>
+      <div class="nav-links" id="nav-links">
+        <a href="index.html#how">How it works</a>
+        <a href="index.html#use-cases">Use cases</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+        <a class="btn btn-primary btn-sm" href="downloads.html">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main" class="shell page">
+    <span class="kicker">Documentation</span>
+    <h1>Bring your own project</h1>
+    <p class="lead">Any workload whose runs are independent and produce a number fits. Here is everything you need to adapt it, with complete examples you can download.</p>
+
+    <div class="resource-grid">
+      <article class="resource"><span class="kicker">Start here</span><h3>Quickstart</h3><p>The smallest working setup: a two-knob campaign, a worker test and a pure-Python evaluator.</p>
+        <div class="links"><a class="btn btn-ghost btn-sm" href="examples/quickstart/campaign.json">campaign.json</a><a class="btn btn-ghost btn-sm" href="examples/quickstart/evaluator.py">evaluator.py</a><a class="btn btn-ghost btn-sm" href="examples/quickstart/worker-test.json">worker-test.json</a></div></article>
+      <article class="resource"><span class="kicker">GPU</span><h3>PyTorch tuning</h3><p>A real deep-learning search: log-scaled learning rate, width, dropout and optimizer, on CPU or one GPU per trial.</p>
+        <div class="links"><a class="btn btn-ghost btn-sm" href="examples/ml-pytorch/campaign.json">campaign.json</a><a class="btn btn-ghost btn-sm" href="examples/ml-pytorch/campaign-gpu.json">GPU variant</a><a class="btn btn-ghost btn-sm" href="examples/ml-pytorch/evaluator.py">evaluator.py</a></div></article>
+      <article class="resource"><span class="kicker">For your AI assistant</span><h3>LLM setup guide</h3><p>Hand this to Claude, Codex or Copilot along with your repository. It explains the contract and the validation steps.</p>
+        <div class="links"><a class="btn btn-primary btn-sm" href="skills/team-setup.md">team-setup.md</a><a class="btn btn-ghost btn-sm" href="examples/trialfleet_sdk.py">trialfleet_sdk.py</a></div></article>
+    </div>
+
+    <div class="prose">
+      <h2>1 · Describe the search</h2>
+      <p>A campaign is one JSON file. <code>space</code> maps each knob to a list of choices or a typed range. <code>objectives</code> says which metrics to minimise or maximise. <code>scale</code> is the size of change that matters, and <code>weight</code> sets its share of the score.</p>
+<pre><code>{
+  "adapter": "my-project",
+  "space": {
+    "lr":        {"type": "float", "low": 1e-4, "high": 0.3, "log": true},
+    "layers":    {"type": "int", "low": 2, "high": 12},
+    "optimizer": ["adam", "sgd"]
+  },
+  "objectives": {
+    "val_loss": {"direction": "min", "scale": 0.01},
+    "seconds":  {"direction": "min", "scale": 60, "weight": 0.2}
+  },
+  "constraints": {"val_accuracy": {"min": 0.5}},
+  "policy": "auto",
+  "budget": 200, "seconds": 3600, "threads": 4, "gpus": 1
+}</code></pre>
+      <p><b>Policies:</b> <code>auto</code> and <code>tpe</code> use Bayesian search, <code>grid</code> lists a finite space exhaustively, <code>random</code> gives a baseline, and <code>adaptive</code> runs local search. You can pass <code>--policy my_policy.py</code> to use your own <code>propose()</code>. Use <code>seeds</code> to evaluate known-good settings first.</p>
+
+      <h2>2 · Write the evaluator</h2>
+      <p>The worker runs your command with <code>request.json</code> and an output folder. The SDK handles parsing, timing, artifacts and failure types:</p>
+<pre><code>from trialfleet_sdk import run
+
+def evaluate(trial):
+    if trial.params["layers"] > 10 and not trial.gpus:
+        trial.environment("needs a GPU")    # held back, not counted as a bad setting
+    loss, acc, secs = train(**trial.params, threads=trial.threads)
+    trial.add_artifact("checkpoint.pt")
+    return {"val_loss": loss, "val_accuracy": acc, "seconds": secs}
+
+if __name__ == "__main__":
+    run(evaluate)</code></pre>
+      <p>CUDA out-of-memory errors are reported as <code>oom</code>, so the worker cuts its slot count and the trial is retried. Missing tools are reported as <code>environment</code>, and the worker is held back without counting against the search. Keep the test set out of the objective: report it as an extra metric, as the PyTorch example does.</p>
+
+      <h2>3 · Register the command on each worker</h2>
+<pre><code>{"adapter": "my-project",
+ "argv": ["/path/to/python", "/path/to/evaluator.py"]}</code></pre>
+      <p>Save this as <code>worker.json</code> and choose it under <b>Custom evaluator JSON</b> in the Worker app. Or, from a terminal:</p>
+<pre><code>python worker.py --endpoint https://coordinator:8765 --credential-file device.token \
+  --gpus 0,1 --slots 2 --adapter-name my-project \
+  --adapter-command /path/to/python /path/to/evaluator.py</code></pre>
+      <p>Each trial is given its own GPUs through <code>CUDA_VISIBLE_DEVICES</code>. With <code>"gpus": 1</code> in the campaign, a two-GPU worker runs two trials side by side.</p>
+
+      <h2>4 · Add a worker test</h2>
+      <p>A worker test is a fixed setting and the result it must reproduce, which catches broken drivers or toolchains before real work starts. Checks can be exact (<code>equals</code>) or bounded (<code>min</code>/<code>max</code>).</p>
+
+      <h2>5 · Run it</h2>
+      <p>Open the campaign in the Coordinator, then use <b>Add device</b> to create a credential for each machine. Give each person their credential file privately. The dashboard shows live trials, devices, GPU use and the Pareto trade-offs. <b>Export best</b> packs the verified winner with its artifacts.</p>
+    </div>
+  </main>
+  <footer>
+    <div class="shell">
+      <span>© 2026 TrialFleet · Distributed experiment optimizer</span>
+      <nav aria-label="Footer"><a href="index.html">Overview</a><a href="docs.html">Docs</a><a href="downloads.html">Downloads</a><a href="releases.json">Release feed</a><a href="https://github.com/Mazen91235/TrialFleet">GitHub</a></nav>
+    </div>
+  </footer>
+</body>
+</html>

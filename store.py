@@ -9,7 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from search import bounds, encode, fingerprint, propose, vector
+from search import candidate_list, contains, encode, fingerprint, propose, score, vector, violations
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -64,7 +64,8 @@ class Store:
         self.offline_seconds = timing["offline_seconds"] if timing else 15
         spec = campaign.get("qualification")
         self.baseline = fingerprint([campaign["adapter"], spec]) if spec else ""
-        self.candidates = [(fingerprint(params), params) for params in bounds(campaign)]
+        # Finite spaces are listed once. Continuous or very large spaces are sampled by the policy.
+        self.candidates = candidate_list(campaign)
         with self.connect() as db:
             # SQLite requires rollback journals for atomic transactions across attached files.
             db.execute("PRAGMA main.journal_mode=DELETE" if self.workers_path else "PRAGMA main.journal_mode=WAL")
@@ -280,7 +281,8 @@ class Store:
                 self.campaign["adapter"] not in health.get("adapters", []) or
                 health.get("memory_free_mb", 0) < limits_config["memory_mb"] or
                 health.get("disk_free_mb", 0) < limits_config["disk_mb"] or
-                health.get("gpu_free_mb", 0) < limits_config.get("gpu_memory_mb", 0)):
+                health.get("gpu_free_mb", 0) < limits_config.get("gpu_memory_mb", 0) or
+                health.get("gpu_slots_free", len(health.get("gpus") or [])) < limits_config.get("gpus", 0)):
                 return reply
             if testing:
                 threads = spec.get("threads", 1)
@@ -333,7 +335,7 @@ class Store:
                 return None
             params, phase = proposed
             valid_phases = {"screen", "verify"} if self.campaign.get("screen") else {"verify"}
-            if phase not in valid_phases or params not in dict(self.candidates).values():
+            if phase not in valid_phases or not contains(self.campaign, params):
                 raise ValueError("Proposal outside the configured search space")
             if any(row["phase"] == phase and row["params"] == params for row in trials):
                 raise ValueError("Proposal has already been tried")
@@ -356,11 +358,11 @@ class Store:
         db.execute(f"UPDATE {schema}.trials SET status='running' WHERE id=?", (trial["id"],))
         offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads, assigned_at=now,
                      objectives=self.campaign["objectives"], campaign=fingerprint(self.campaign),
-                     timeout=self.duration(trial["phase"]))
+                     timeout=self.duration(trial["phase"]), gpus=self.campaign.get("gpus", 0))
         if qualify:
             spec = self.campaign["qualification"]
             offer.update(phase="verify", qualification=True, settings=spec.get("settings", {}),
-                         timeout=spec.get("timeout_seconds", offer["timeout"]))
+                         timeout=spec.get("timeout_seconds", offer["timeout"]), gpus=spec.get("gpus", 0))
         elif "settings" in self.campaign:
             offer["settings"] = self.campaign["settings"]
         return offer
@@ -450,7 +452,9 @@ class Store:
                 try:
                     spec = json.loads(row["spec"]) if qualification and row["spec"] else None
                     if not qualification:
-                        values = vector(self.campaign, result.get("metrics", {}))
+                        vector(self.campaign, result.get("metrics", {}))
+                        if broken := violations(self.campaign, result.get("metrics", {})):
+                            raise ValueError("Constraint violated: " + "; ".join(broken))
                     verify = row["phase"] != "screen"
                     if verify and result.get("validated") is not True:
                         raise ValueError("Verification evidence is missing")
@@ -495,10 +499,10 @@ class Store:
             if qualification:
                 return {"accepted": True, "status": status}
             current = db.execute("SELECT score FROM best_events ORDER BY id DESC LIMIT 1").fetchone()
-            score = sum(values) / len(values)
-            if row["phase"] == "verify" and (current is None or score < current[0]):
+            value = score(self.campaign, result["metrics"])
+            if row["phase"] == "verify" and (current is None or value < current[0]):
                 db.execute("INSERT INTO best_events(attempt,score,recorded) VALUES (?,?,?)",
-                           (lease, score, self.clock()))
+                           (lease, value, self.clock()))
             machine = db.execute(f"SELECT health FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
             limit = min(32, json.loads(machine[0] or "{}").get("limit", 1))
             db.execute(f"""UPDATE {self.registry}.devices SET streak=(streak+1)%3,

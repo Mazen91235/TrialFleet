@@ -50,7 +50,7 @@ def journal(store):
 
     if not (directory / ".git" / "HEAD").is_file():
         git("init", "-q")
-        git("config", "user.name", "PPA Coordinator")
+        git("config", "user.name", "TrialFleet Coordinator")
         git("config", "user.email", "coordinator@localhost")
     for event in store.event_rows():
         if event["committed"]:

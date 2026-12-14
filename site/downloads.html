@@ -3,30 +3,69 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="All PPA Coordinator and Worker packages for Windows and Linux.">
-  <title>Downloads · PPA Coordinator</title>
+  <title>Downloads · TrialFleet</title>
+  <meta name="description" content="TrialFleet Coordinator and Worker desktop apps for Windows and Linux, with signed updates.">
+  <meta name="theme-color" content="#070d19">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TrialFleet">
+  <meta property="og:title" content="Downloads · TrialFleet">
+  <meta property="og:description" content="TrialFleet Coordinator and Worker desktop apps for Windows and Linux, with signed updates.">
+  <meta property="og:image" content="og-image.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="og-image.jpg">
   <link rel="stylesheet" href="style.css">
   <script defer src="release-data.js"></script>
   <script defer src="downloads.js"></script>
+  <script defer src="site.js"></script>
 </head>
 <body data-page="downloads">
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="glow" aria-hidden="true"></div>
   <header class="site-header">
     <nav class="shell" aria-label="Main navigation">
-      <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">◫</span>PPA Coordinator</a>
-      <div class="nav-links"><a href="skills.html">Team setup</a><a href="downloads.html" aria-current="page">All downloads</a></div>
+      <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="30" height="30">TrialFleet</a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="nav-links">Menu</button>
+      <div class="nav-links" id="nav-links">
+        <a href="index.html#how">How it works</a>
+        <a href="index.html#use-cases">Use cases</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="docs.html">Docs</a>
+        <a class="btn btn-primary btn-sm" href="downloads.html" aria-current="page">Download</a>
+      </div>
     </nav>
   </header>
-  <main class="shell download-page">
-    <h1>Downloads</h1>
-    <p id="platform" aria-live="polite">Checking available builds…</p>
+
+  <main id="main" class="shell page">
+    <span class="kicker">Downloads</span>
+    <h1>Get the desktop apps</h1>
+    <p class="lead">Install the <b>Coordinator</b> on one machine that stays on. Install the <b>Worker</b> on every machine that should run trials, including that one if you like.</p>
+    <p class="notice" id="platform" aria-live="polite">Checking available builds…</p>
     <div id="downloads" class="platform-list"></div>
-    <section id="updates" class="install">
-      <h2>Install and update</h2>
-      <p>Extract the whole archive and open the Coordinator or Worker executable inside. When updating, close the old app before opening the new one. The apps store campaign and worker data outside the extracted folder.</p>
-      <p>Set the <a href="releases.json">release feed</a> in either app and select <strong>Check for updates</strong>. With the trusted release key, the apps verify the signature and package checksum, then install and restart after you confirm.</p>
-      <p>Real PPA work uses the pinned Linux toolchain. On Windows, the Worker app can run the evaluator in WSL2. Use the built-in mock evaluator to try both apps without the course tools.</p>
-    </section>
+
+    <div class="prose" id="updates">
+      <h2>Install</h2>
+      <p>Extract the whole archive and open the Coordinator or Worker executable inside. Nothing is written to the system: campaigns, results and worker credentials live in your user profile (<code>%LOCALAPPDATA%\TrialFleet</code> on Windows, <code>~/.local/state/trialfleet</code> on Linux), so you can replace the app folder safely.</p>
+      <h2>Update</h2>
+      <p>Set the <a href="releases.json">release feed</a> in either app and select <b>Check for updates</b>. Before anything is installed, the apps check the feed's Ed25519 signature and each package's SHA-256 checksum. Then they install and restart, after you confirm.</p>
+      <h2>Try it without any project</h2>
+      <p>Open the Coordinator with the default <code>mock</code> campaign and click <b>Start local mock worker</b>. To try real GPU work, use the <a href="examples/ml-pytorch/campaign.json">PyTorch example</a>.</p>
+      <h2>From source</h2>
+<pre><code>git clone &lt;repository&gt; trialfleet &amp;&amp; cd trialfleet
+python -m venv .venv &amp;&amp; .venv/bin/pip install -r requirements.txt
+python app.py --campaign campaigns/mock.json        # coordinator
+python worker.py --endpoint http://127.0.0.1:8765 \
+  --credential-file device.token --adapter mock      # worker</code></pre>
+    </div>
   </main>
-  <footer class="shell"><span>Windows and Linux desktop apps</span><a href="index.html">Back to overview</a></footer>
+  <footer>
+    <div class="shell">
+      <span>© 2026 TrialFleet · Distributed experiment optimizer</span>
+      <nav aria-label="Footer"><a href="index.html">Overview</a><a href="docs.html">Docs</a><a href="downloads.html">Downloads</a><a href="releases.json">Release feed</a><a href="https://github.com/Mazen91235/TrialFleet">GitHub</a></nav>
+    </div>
+  </footer>
 </body>
 </html>

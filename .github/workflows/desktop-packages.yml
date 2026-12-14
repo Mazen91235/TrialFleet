@@ -39,20 +39,20 @@ jobs:
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $env:PPA_DESKTOP_HOME = Join-Path $env:RUNNER_TEMP 'ppa-smoke'
-          foreach ($entry in @('ppa-coordinator/ppa-coordinator.exe --launcher-smoke','ppa-worker/ppa-worker.exe --gui-smoke')) {
+          $env:TRIALFLEET_HOME = Join-Path $env:RUNNER_TEMP 'trialfleet-smoke'
+          foreach ($entry in @('trialfleet-coordinator/trialfleet-coordinator.exe --launcher-smoke','trialfleet-worker/trialfleet-worker.exe --gui-smoke')) {
             $exe, $flag = $entry.Split(' ', 2)
             $process = Start-Process -FilePath ".build/windows-x64/bundles/$exe" -ArgumentList $flag -PassThru -Wait
             if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           }
-          $env:PPA_TEST_WORKER_ENGINE = '.build/windows-x64/bundles/ppa-worker/engine/worker-engine/worker-engine.exe'
+          $env:TRIALFLEET_TEST_WORKER_ENGINE = '.build/windows-x64/bundles/trialfleet-worker/engine/worker-engine/worker-engine.exe'
           python -m unittest discover -s tests -p test_desktop.py
       - if: runner.os == 'Linux'
         run: |
-          export PPA_DESKTOP_HOME="$RUNNER_TEMP/ppa-smoke"
-          timeout 20s xvfb-run -a .build/linux-x64/bundles/ppa-coordinator/ppa-coordinator --launcher-smoke
-          timeout 20s xvfb-run -a .build/linux-x64/bundles/ppa-worker/ppa-worker --gui-smoke
-          PPA_TEST_WORKER_ENGINE=.build/linux-x64/bundles/ppa-worker/engine/worker-engine/worker-engine python -m unittest discover -s tests -p test_desktop.py
+          export TRIALFLEET_HOME="$RUNNER_TEMP/trialfleet-smoke"
+          timeout 20s xvfb-run -a .build/linux-x64/bundles/trialfleet-coordinator/trialfleet-coordinator --launcher-smoke
+          timeout 20s xvfb-run -a .build/linux-x64/bundles/trialfleet-worker/trialfleet-worker --gui-smoke
+          TRIALFLEET_TEST_WORKER_ENGINE=.build/linux-x64/bundles/trialfleet-worker/engine/worker-engine/worker-engine python -m unittest discover -s tests -p test_desktop.py
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

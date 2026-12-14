@@ -23,11 +23,17 @@ def launch_window(title, description):
 
     window = tk.Tk()
     window.title(title)
-    window.geometry("845x635")
-    window.minsize(650, 515)
+    window.geometry("900x720")
+    window.minsize(700, 600)
     dark_theme(window)
-    outer = ttk.Frame(window, padding=22)
+    outer = ttk.Frame(window, padding=(24, 20))
     outer.pack(fill="both", expand=True)
-    ttk.Label(outer, text=title, font=("Segoe UI", 23, "bold")).pack(anchor="w")
+    heading = ttk.Frame(outer)
+    heading.pack(anchor="w")
+    product, _, role = title.partition(" ")
+    ttk.Label(heading, text="◆", style="Brand.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(heading, text=product, style="Title.TLabel").pack(side="left")
+    if role:
+        ttk.Label(heading, text=role, style="Title.TLabel", foreground="#8ea0bb").pack(side="left", padx=(8, 0))
     ttk.Label(outer, text=description, style="Muted.TLabel", wraplength=700).pack(anchor="w", pady=(4, 16))
     return window, outer

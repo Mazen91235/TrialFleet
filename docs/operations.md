@@ -1,0 +1,113 @@
+# Operating TrialFleet
+
+Installing, releasing, connecting devices, HTTPS, and day-to-day operation. For a project overview, see the [README](../README.md).
+
+Installs from before the rename keep working: when the new data folder doesn't exist yet, the apps keep using the legacy `PPA Coordinator` (Windows) or `ppa-coordinator` (Linux) folder. `TRIALFLEET_HOME` overrides the location, and the older `PPA_DESKTOP_HOME` is still honoured. Packages are now named `trialfleet-coordinator` and `trialfleet-worker`, so the first upgrade from 0.2.x is a manual replacement of the app folder.
+
+## Desktop apps and updates
+
+The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x64 TAR.GZ packages. Extract the whole archive and run its main executable. The helper engine and runtime folders stay beside it. The Linux packages are built on Ubuntu 24.04. Windows runs the mock workload locally and can launch PPA in WSL2 with the course tools and Python installed there. The Linux GUI runs PPA with an existing Linux course installation and system Python.
+
+The Coordinator launcher browses for a campaign JSON, results database, shared worker registry, worker-test JSON, and an optional trusted Python policy. A policy defines `propose(campaign, trials, now, candidates)` and returns `(parameters, phase)` or `None`. Candidates are pairs of a configuration fingerprint and its parameter dictionary. Keep the policy quick and deterministic. The coordinator checks proposals against the configured space, phase, deadline, and trials already assigned. Changing the policy or qualification file requires a fresh results database. From source, run `python coordinator_app.py` or `python worker_app.py`.
+
+The Worker launcher takes an endpoint, a local device credential file, and a worker state directory. For other projects, select **Custom** and browse to a local evaluator JSON that declares the adapter name and command. On Windows choose **PPA (WSL2)** for course runs and specify the Ubuntu distribution and accelerator checkout. Enable the Windows loopback bridge only when reaching the coordinator on the same Windows host through WSL NAT. The **Monitor** tab shows the execution environment, current jobs, local best verified result, and attempt logs. A token can be explicitly revealed from **View credential**.
+
+Use the Coordinator's **Settings** tab to set the listen address, TLS files, worker poll interval, lease duration, offline threshold, and retry delays. These settings apply the next time you open a campaign and are sent to workers on their next successful poll. Campaign resource limits and trial deadlines remain part of the campaign JSON.
+
+Desktop app data defaults to `%LOCALAPPDATA%\TrialFleet` on Windows and `$XDG_STATE_HOME/trialfleet` or `~/.local/state/trialfleet` on Linux. If workers are already enrolled through the source app, select its existing `Agent/.state/workers.sqlite` in the Coordinator launcher instead of creating a new registry. Choose existing files when resuming a campaign. Windows WSL worker state defaults to the Linux user's home filesystem.
+
+To make a release, update `VERSION` and run the following on each build OS:
+
+```bash
+python -m pip install -r requirements-build.txt
+python build_desktop.py native --feed https://YOUR-DOWNLOAD-HOST/releases.json --public-key release-public.pem
+```
+
+Use the private repo’s **Desktop packages** workflow to build both platforms, or place the native platform folders together under `dist/`. Generate the release site with the signing key kept outside the repository:
+
+```bash
+python build_desktop.py site --signing-key /path/to/release-signing.private.pem
+```
+
+Publish the generated website, `releases.json`, and `releases.json.sig` on a stable HTTPS host. Keep the same manifest URL across releases and publish its new version once all archives are available. You can serve archives alongside the website or use a Drive folder. To use Drive, upload each immutable versioned archive there, then give `build_desktop.py site --asset-urls links.json` a JSON object mapping each archive filename to its direct HTTPS download link. Use Drive's direct download link (`webContentLink`), rather than its preview URL. Test every link from a clean browser session and a client without Google credentials. The desktop updater needs the actual file bytes without a sign-in or confirmation page.
+
+The installed app checks the configured feed at startup and every 15 minutes while open. Use **Check for updates** any time or **Download update** when one is available. The app verifies the feed signature with its trusted Ed25519 public key. After confirmation, it downloads the package, checks its signed length and SHA-256, stages the replacement, and restarts. The updater restores the previous version if the new app fails to start. Keep databases, credentials and custom project files outside the extracted app folder. Let active jobs finish and stop the Worker before updating. The first upgrade from the 0.1.0 packages is a manual replacement because those packages only offered a browser download.
+
+The private signing key stays with the release publisher. Never upload it beside the manifest. The bundled public key is safe to distribute with the apps. If using your own release key, generate a pair with `python build_desktop.py keys --private-key /safe/outside/release-signing.private.pem --public-key release-public.pem`, then build with that public key or select it through **Trusted update key**. Keep a backup of the signing key.
+
+To preview the download site locally, run `python -m http.server 8000 --bind 127.0.0.1 --directory dist/site` and open `http://127.0.0.1:8000`. That local preview can also be used as an update feed at `http://127.0.0.1:8000/releases.json`.
+
+## Quick demo
+
+Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal and the PPA adapter. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python app.py
+```
+
+Open **Devices → Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
+
+## Add a device
+
+1. Open **Devices → Add device**, enter its name and create a credential. **Show worker setup** expands instructions for Linux, WSL2 and Codespaces.
+2. Send the Agent folder and that device's credential privately. Create a plain-text `device.token` on the worker containing the copied value. On Linux run `chmod 600 device.token`.
+3. Choose a loopback/SSH route or a verified HTTPS endpoint.
+4. From the worker's regular shell, run:
+
+```bash
+python3 worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
+```
+
+Check that the device goes **Online** and reports resources above the campaign floors. For PPA, qualify the worker as described above. Removing a device revokes its active leases and permits its optimization trials to be assigned again. Enroll it again to issue a new credential.
+
+### Loopback and SSH
+
+On a Linux coordinator, another terminal on the same machine can use loopback. Windows and WSL2 can use loopback directly when mirrored networking allows the Linux process to reach the Windows service. For a Windows coordinator and a WSL2 worker on the **same physical machine** in NAT mode, append `--windows-python /mnt/c/Python312/python.exe` to the worker command. Change the path to match the host's Python installation. This uses WSL interop to reach the Windows coordinator's loopback and needs no listener on the LAN. For remote teammates, use SSH or HTTPS. A teammate with authorized SSH access to the coordinator can run this on their worker:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@coordinator
+```
+
+If the coordinator has SSH access to the worker, run the reverse tunnel on the coordinator:
+
+```bash
+ssh -N -R 127.0.0.1:8765:127.0.0.1:8765 user@worker
+```
+
+For a private Codespace that you already have access to, run the reverse tunnel from the coordinator using GitHub CLI. Then use the ordinary loopback worker command in the Codespace. Keep its spool under a persistent `/workspaces` directory and account for Codespace suspension.
+
+```bash
+gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
+```
+
+### HTTPS
+
+For direct LAN or private-network access, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
+
+```powershell
+python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
+```
+
+Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-ca.pem` for a private signing CA. Both ends require TLS for direct remote connections. A disabled worker can still upload late logs from attempts it owned. Late outcomes cannot affect rankings.
+
+## Monitor, resume and finish
+
+- **Trials and attempts** lists completed, failed and reassigned work. Open an attempt for settings, validation evidence and its live log tail. Export a history CSV for analysis. **Trade-offs** lists nondominated, verified attempts.
+- **Devices** refreshes regularly. Open a worker to see its latest resource sample, processes, history and best verified attempt. Linux provides process-tree CPU, RSS and observed I/O through procfs or `psutil`. On Windows, install optional `psutil` for process counters. NVIDIA inventory and utilization describe the entire GPU. Per-process VRAM is shown when `nvidia-smi` exposes an allocation for a PID in the trial. Process-tree CPU uses 100% per logical core. Observed I/O may drop when child processes exit.
+- **Pause dispatch** lets in-flight evaluations finish. Workers reconnect at 30, 60, 120, 240, 480, 960 and then 1920 seconds. To skip the remaining delay for a worker that is reachable again, select it under **Devices** and click **Reconnect**. An updated, running worker checks for that request every few seconds during backoff. The request stays queued until its next normal poll. If the machine or worker process stopped, restart the worker with its existing credential and state directory. OOM failures lower slot limits and retry with fewer threads. Three successes permit a one-slot increase up to the worker's configured cap. The thresholds gate scheduling. Host or cgroup policy controls hard resource enforcement.
+- Reopen the app with the same manifest, results database and worker registry after reboot. Restart each worker with the same credential and spool. SQLite preserves campaign decisions, received logs, verified artifacts, rankings and journal state. A live worker can renew its lease if it reconnects before expiry. Work interrupted after expiry goes back to the pool and starts its flow from the beginning. To keep the coordinator reachable with the desktop closed, enable dispatch and reopen the same command with `--headless`. Arrange OS startup separately if needed.
+- **Commit verified improvements to local Git journal** records accepted improvements in a separate Git repository beside the database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
+- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
+
+
+## Hosting the website on Vercel
+
+The repository root holds a `vercel.json`. Vercel runs `scripts/build-site.sh`, which copies `site/`, the examples, the SDK and the benchmark charts into `public/`. It also turns the link-preview image into an absolute URL on the production domain.
+
+1. In Vercel, choose **Add New → Project** and import the `TrialFleet` repository.
+2. Leave **Framework Preset** on *Other* and **Root Directory** at the repository root. The build settings come from `vercel.json`.
+3. Deploy. Every push to `main` redeploys the site.
+
+To publish download packages too, run `python build_desktop.py site ...` (see [Desktop apps and updates](#desktop-apps-and-updates)) and serve that folder instead. Set `SITE_URL` when building elsewhere, for example `SITE_URL=https://example.com sh scripts/build-site.sh`.
