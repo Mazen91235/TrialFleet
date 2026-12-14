@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
+
+DISPLAY_KEYS = frozenset({"score_label", "score_metric"})
+
+
+def campaign_key(campaign):
+    """Identity of a campaign's search; display-only fields may change freely."""
+    return fingerprint({name: value for name, value in campaign.items() if name not in DISPLAY_KEYS})
+
 class Store:
     def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None, policy=None, timing=None):
         self.path = Path(path)
@@ -75,7 +83,8 @@ class Store:
                 # Prefix the created objects. Foreign keys and index targets resolve within that schema.
                 db.executescript(re.sub(r"(IF NOT EXISTS )(\w+)", r"\g<1>workers.\2", SCHEMA))
         with self.transaction() as db:
-            key = fingerprint(campaign)
+            # Display-only fields may change without invalidating the results database.
+            key = campaign_key(campaign)
             row = db.execute("SELECT value FROM settings WHERE name='campaign'").fetchone()
             if row and row["value"] != key:
                 raise ValueError("Existing database belongs to a different campaign")
@@ -357,7 +366,7 @@ class Store:
                    (lease, trial["id"], device, now, now + self.lease_seconds, slots, threads))
         db.execute(f"UPDATE {schema}.trials SET status='running' WHERE id=?", (trial["id"],))
         offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads, assigned_at=now,
-                     objectives=self.campaign["objectives"], campaign=fingerprint(self.campaign),
+                     objectives=self.campaign["objectives"], campaign=campaign_key(self.campaign),
                      timeout=self.duration(trial["phase"]), gpus=self.campaign.get("gpus", 0))
         if qualify:
             spec = self.campaign["qualification"]

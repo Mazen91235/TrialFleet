@@ -94,7 +94,7 @@
       <div class="steps">
         <article class="step reveal"><h3>Describe the search</h3><p>A campaign JSON lists the knobs (choices, integer and float ranges, log scales), the metrics to minimise or maximise, constraints and a budget.</p></article>
         <article class="step reveal"><h3>Plug in your evaluator</h3><p>Any command that reads <code>request.json</code> and writes <code>result.json</code>. The Python SDK makes it a single <code>evaluate(trial)</code> function.</p></article>
-        <article class="step reveal"><h3>Add machines</h3><p>Each worker gets its own credential, runs a known-good test case, then pulls trials over HTTPS. It finds its GPUs and memory and fills its slots.</p></article>
+        <article class="step reveal"><h3>Add machines</h3><p>Paste one join code into the Worker app. Each worker runs a known-good test case, then pulls trials over HTTPS. It finds its GPUs and memory and fills its slots.</p></article>
         <article class="step reveal"><h3>Get a verified winner</h3><p>Promising results are re-run on a second machine before they count. You can export the best run with its artifacts, logs and checksums.</p></article>
       </div>
       <div class="diagram reveal">

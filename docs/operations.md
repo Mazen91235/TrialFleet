@@ -49,18 +49,29 @@ python app.py
 
 Open **Devices → Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
 
-## Add a device
+## Add a worker
 
-1. Open **Devices → Add device**, enter its name and create a credential. **Show worker setup** expands instructions for Linux, WSL2 and Codespaces.
-2. Send the Agent folder and that device's credential privately. Create a plain-text `device.token` on the worker containing the copied value. On Linux run `chmod 600 device.token`.
-3. Choose a loopback/SSH route or a verified HTTPS endpoint.
-4. From the worker's regular shell, run:
+You only need the two apps. No files, tokens or certificates to copy by hand.
+
+1. **On the coordinator computer**, in the launcher, tick **Let workers on other computers connect** if any worker is on a different computer, then open the campaign. (Leave it off when every worker runs on this computer.) If Windows asks whether to allow the coordinator on your network, choose **Allow**.
+2. Go to **Devices → Add device**, type a name for the worker computer and click **Create join code**, then **Copy join code**. Send the code privately: it works like a password for that one worker.
+3. **On the worker computer**, install and open **TrialFleet Worker**. Paste the code into **Join code**, choose the workload, and click **Start worker**.
+
+The worker appears **Online** in the Devices tab within a few seconds. If the campaign has a worker test, select the device and click **Test worker**. Make one join code per computer. **Remove** a device to revoke its code; its active trials are requested again.
+
+The worker and coordinator must be able to reach each other: same Wi-Fi or LAN, a VPN such as Tailscale, or an SSH tunnel (below). If the address in the Add device window is wrong (for example a VPN address is preferred), edit **Coordinator address** before creating the code.
+
+### Behind the scenes
+
+When other computers are allowed, the coordinator listens on all interfaces over HTTPS with a self-signed certificate it creates on first use. The join code carries the coordinator address, that worker's credential and the certificate, so the worker trusts exactly this coordinator. The worker saves them in its data folder. The coordinator stores only a hash of each credential.
+
+### Command-line workers
+
+On servers, WSL2 or Codespaces without the desktop app, open **Command-line setup** in the Add device window. It shows the address, the credential to save as `device.token` (`chmod 600` on Linux) and the exact command:
 
 ```bash
-python3 worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
+python3 worker.py --endpoint https://192.168.1.20:8765 --credential-file device.token --ca coordinator-ca.pem --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
 ```
-
-Check that the device goes **Online** and reports resources above the campaign floors. For PPA, qualify the worker as described above. Removing a device revokes its active leases and permits its optimization trials to be assigned again. Enroll it again to issue a new credential.
 
 ### Loopback and SSH
 
@@ -82,9 +93,9 @@ For a private Codespace that you already have access to, run the reverse tunnel 
 gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
 ```
 
-### HTTPS
+### Your own HTTPS certificate
 
-For direct LAN or private-network access, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
+The launcher's automatic certificate is enough for most teams. To use your own instead, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
 
 ```powershell
 python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key

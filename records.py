@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 from evaluate import digest
-from store import fingerprint
+from store import campaign_key
 from worker import write
 
 
@@ -13,7 +13,7 @@ def manifest(store, attempt):
     if row["phase"] not in {"verify", "qualify"} or row["status"] != "passed":
         raise ValueError("Select a verified passing attempt")
     qualification = row["phase"] == "qualify"
-    return {"campaign": None if qualification else fingerprint(store.campaign),
+    return {"campaign": None if qualification else campaign_key(store.campaign),
             "qualification_baseline": row["baseline"] if qualification else None,
             "attempt": attempt, "device": row["device"],
             "trial": row["trial"], "phase": row["phase"], "parameters": row["params"], "objectives": row["metrics"],
