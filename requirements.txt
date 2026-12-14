@@ -1,0 +1,6 @@
+# Install with: python -m pip install -r requirements.txt
+# Python 3.12+ is required. The coordinator and worker otherwise use the standard library.
+# Desktop only: install OS-provided Tk support (python3-tk on Ubuntu/Debian).
+# Git and the pinned LibreLane, Ciel sky130A PDK, and Icarus/VVP are system tools.
+# See README.md and initial_prompt.txt for the PPA worker setup.
+psutil>=6.0,<8

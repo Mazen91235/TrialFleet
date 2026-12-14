@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.state/
+worker-state/
+*.token
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.key
+verified-*/

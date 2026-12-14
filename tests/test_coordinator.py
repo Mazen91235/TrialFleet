@@ -1,0 +1,276 @@
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from evaluate import ppa_settings
+from protocol import Client, server
+from records import export, journal
+from search import frontier, load_campaign, propose
+from store import Store
+from worker import Worker
+
+ROOT = Path(__file__).resolve().parents[1]
+HEALTH = {"adapters": ["mock"], "limit": 2, "threads": 4,
+          "memory_free_mb": 512, "disk_free_mb": 512}
+
+
+class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.campaign = load_campaign(ROOT / "campaigns/mock.json")
+        self.campaign.update(screen=False)
+        self.now = 1000
+        self.store = Store(self.root / "test.sqlite", self.campaign, lambda: self.now, lease_seconds=20)
+        self.first, self.key = self.store.enroll("first")
+        self.second, _ = self.store.enroll("second")
+        self.store.setting("paused", False)
+
+    def offer(self, worker=None, leases=(), health=HEALTH):
+        return self.store.poll(worker or self.first, health, list(leases))["offer"]
+
+    def result(self, offer, worker=None, value=3):
+        device, lease = worker or self.first, offer["lease"]
+        data = b"artifact evidence " + lease.encode()
+        self.store.upload(device, lease, "artifact", 0, data)
+        return {"status": "passed", "validated": True, "metrics": {"cost": value, "latency": value},
+                "artifact_sha": hashlib.sha256(data).hexdigest()}
+
+    def test_pause_budget_and_concurrent_polls(self):
+        self.store.setting("paused", True)
+        self.assertIsNone(self.offer())
+        self.assertTrue(self.store.authenticate(self.first, self.key))
+        self.assertFalse(self.store.authenticate(self.first, "bad-token"))
+        self.store.setting("paused", False)
+        with ThreadPoolExecutor(2) as executor:
+            results = list(executor.map(self.offer, [self.first, self.second]))
+        self.assertNotEqual(results[0]["params"], results[1]["params"])
+        self.assertIsNone(self.offer())
+        self.assertIsNone(self.offer(health={**HEALTH, "memory_free_mb": 0}))
+
+    def test_expiration_reassignment_and_late_evidence(self):
+        old = self.offer()
+        self.now += 21
+        replacement = self.offer(self.second)
+        self.assertEqual(old["id"], replacement["id"])
+        self.assertNotEqual(old["lease"], replacement["lease"])
+        self.assertFalse(self.store.finish(self.first, old["lease"], {"status": "passed"})["accepted"])
+        self.assertEqual(self.store.upload(self.first, old["lease"], "log", 0, b"late")["offset"], 4)
+        result = self.result(replacement, self.second)
+        self.assertTrue(self.store.finish(self.second, replacement["lease"], result)["accepted"])
+        self.assertEqual(self.store.snapshot()[3]["attempt"], replacement["lease"])
+
+    def test_renewal_remove_paused_restart_and_checkpoint(self):
+        offer = self.offer()
+        lease = offer["lease"]
+        self.assertEqual(self.store.upload(self.first, lease, "log", 3, b"abc")["offset"], 0)
+        self.assertEqual(self.store.upload(self.first, lease, "log", 0, b"one")["offset"], 3)
+        self.now += 17
+        self.offer(leases=[lease])
+        reopened = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
+        self.now += 6
+        self.assertEqual(reopened.snapshot()[2][0]["status"], "running")
+        self.assertEqual(reopened.upload(self.first, lease, "log", 0, b"one")["offset"], 3)
+        self.assertEqual(reopened.upload(self.first, lease, "log", 3, b"two")["offset"], 6)
+        stream = io.BytesIO()
+        reopened.evidence(lease, "log", stream, tail_bytes=4)
+        self.assertEqual(stream.getvalue(), b"etwo")
+        reopened.remove(self.first)
+        self.assertFalse(reopened.authenticate(self.first, self.key))
+        self.assertTrue(reopened.poll(self.first, HEALTH, [lease])["revoked"])
+        self.assertFalse(reopened.finish(self.first, lease, {"status": "passed"})["accepted"])
+        self.assertEqual(reopened.poll(self.second, HEALTH, [])["offer"]["id"], offer["id"])
+
+    def test_verification_gate_idempotence_export_and_journal(self):
+        first = self.offer()
+        result = self.result(first)
+        self.assertEqual(self.store.finish(self.first, first["lease"], result)["status"], "passed")
+        self.assertEqual(self.store.finish(self.first, first["lease"], result)["status"], "passed")
+        invalid = self.offer()
+        result = self.result(invalid, value=1)
+        result["artifact_sha"] = "wrong"
+        self.assertEqual(self.store.finish(self.first, invalid["lease"], result)["status"], "failed")
+        self.assertEqual(len(self.store.event_rows()), 1)
+        directory = export(self.store, first["lease"], self.root)
+        self.assertTrue((directory / "artifact.tar.gz").read_bytes().startswith(b"artifact evidence"))
+        self.assertEqual(json.loads((directory / "manifest.json").read_text())["attempt"], first["lease"])
+        if shutil.which("git"):
+            self.store.setting("journal", True)
+            journal(self.store)
+            commit = self.store.event_rows()[0]["committed"]
+            self.assertEqual(len(commit), 40)
+            with self.store.transaction() as db:
+                db.execute("UPDATE best_events SET committed=NULL")
+            journal(self.store)
+            self.assertEqual(self.store.event_rows()[0]["committed"], commit)
+
+    def test_resources_oom_retries_with_fewer_threads_and_slots_recover(self):
+        first = self.offer()
+        self.assertEqual(first["threads"], 4)
+        self.store.finish(self.first, first["lease"], {"status": "oom"})
+        retry = self.offer()
+        self.assertEqual(retry["id"], first["id"])
+        self.assertEqual(retry["threads"], 2)
+        for trial in [retry, None, None]:
+            candidate = trial or self.offer()
+            self.store.finish(self.first, candidate["lease"], self.result(candidate))
+        machine = next(row for row in self.store.snapshot()[1] if row["id"] == self.first)
+        self.assertEqual(machine["slots"], 2)
+        first, second = self.offer(), self.offer()
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertIsNone(self.offer())
+
+    def test_environment_failure_and_campaign_identity(self):
+        offer = self.offer()
+        self.store.finish(self.first, offer["lease"], {"status": "environment", "reason": "tool missing"})
+        self.assertIsNone(self.offer())
+        self.assertEqual(self.offer(self.second)["id"], offer["id"])
+        with self.assertRaisesRegex(ValueError, "different campaign"):
+            Store(self.store.path, dict(self.campaign, budget=2))
+
+    def test_deadline_and_pareto(self):
+        campaign = load_campaign(ROOT / "campaigns/mock.json")
+        campaign.update(deadline_epoch=1025)
+        self.assertIsNone(propose(campaign, [], 1000))
+        row = {"params": {"x": 2, "y": 1}, "phase": "screen", "status": "passed",
+               "metrics": {"cost": 1, "latency": 2}}
+        self.assertEqual(propose(campaign, [row], 1000), (row["params"], "verify"))
+        self.assertEqual(frontier([(1, 2), (2, 1), (2, 2)]), [0, 1])
+        self.assertEqual(ppa_settings({"geometry": "compact"})["DIE_AREA"], [0, 0, 1170, 1316])
+        with self.assertRaises(ValueError):
+            ppa_settings({"VERILOG_FILES": "other.v"})
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_worker_restart_reaps_process_and_preserves_attempt(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            command = {"mock": [sys.executable, str(ROOT / "evaluate.py"), "mock"]}
+            old = Worker(None, root, command)
+            request = {"adapter": "mock", "lease": "test-recovery", "timeout": 30, "phase": "verify",
+                       "params": {"x": 1, "y": 1}, "settings": {"delay": 15}}
+            old.launch(request)
+            process, _, _ = old.jobs["test-recovery"]
+            try:
+                time.sleep(.25)
+                new = Worker(None, root, command)
+                new.recover()
+                process.wait(timeout=8)
+                outcome = json.loads((root / "test-recovery" / "result.json").read_text())
+                self.assertEqual(outcome["status"], "interrupted")
+                self.assertTrue((root / "test-recovery" / "output.log").exists())
+            finally:
+                if process.poll() is None:
+                    old.interrupt("test-recovery", "interrupted", "test cleanup")
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for a throwaway TLS test certificate")
+    def test_tls_enrollment_and_certificate_validation(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            key, cert = root / "key.pem", root / "cert.pem"
+            conf = root / "openssl.cnf"
+            conf.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n"
+                            "[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\n")
+            generated = subprocess.run(
+                ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+                 "-config", conf.as_posix(), "-keyout", key.as_posix(), "-out", cert.as_posix()],
+                capture_output=True, text=True)
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            store = Store(root / "test.sqlite", load_campaign(ROOT / "campaigns/mock.json"))
+            device, token = store.enroll("secure worker")
+            with server(store, port=0, cert=cert, key=key) as http:
+                thread = threading.Thread(target=http.serve_forever, daemon=True)
+                thread.start()
+                origin = f"https://127.0.0.1:{http.server_port}"
+                try:
+                    with self.assertRaises(urllib.error.URLError):
+                        Client(origin, f"{device}.{token}").call("poll", health=HEALTH, leases=[])
+                    result = Client(origin, f"{device}.{token}", ca=cert).call("poll", health=HEALTH, leases=[])
+                    self.assertFalse(result.get("revoked"))
+                    self.assertIsNone(result["offer"])
+                finally:
+                    http.shutdown()
+                    thread.join()
+
+    def test_two_worker_subprocesses_coordinator_restarts_and_exports(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            config = load_campaign(ROOT / "campaigns/mock.json")
+            config.update(screen=False, budget=8, settings={"delay": 0.38}, seconds=10, verify_seconds=10)
+            config["seeds"].insert(0, {"x": 2, "y": 1})
+            store = Store(root / "campaign.sqlite", config, lease_seconds=4)
+            store.setting("paused", False)
+            daemon = server(store, port=0)
+            port = daemon.server_port
+
+            def serve(http):
+                thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+                thread.start()
+                return thread
+
+            thread = serve(daemon)
+            workers = []
+            try:
+                for index in range(2):
+                    device, key = store.enroll(f"worker {index}")
+                    worker = Worker(Client(f"http://127.0.0.1:{port}", f"{device}.{key}"),
+                                    root / f"worker-{index}",
+                                    {"mock": [sys.executable, str(ROOT / "evaluate.py"), "mock"]},
+                                    interval=.12, backoff=(.2, .35))
+                    runner = threading.Thread(target=worker.run, daemon=True)
+                    runner.start()
+                    workers.append((worker, runner))
+                until = time.monotonic() + 12
+                while time.monotonic() < until and len(store.snapshot()[2]) < 2:
+                    time.sleep(.04)
+                self.assertGreaterEqual(len(store.snapshot()[2]), 2)
+                daemon.shutdown()
+                daemon.server_close()
+                thread.join()
+                time.sleep(.25)
+                reopened = Store(store.path, config, lease_seconds=4)
+                daemon = server(reopened, port=port)
+                thread = serve(daemon)
+                until = time.monotonic() + 22
+                while time.monotonic() < until:
+                    outcome = reopened.snapshot()
+                    if sum(row["status"] == "passed" for row in outcome[0]) == config["budget"]:
+                        break
+                    time.sleep(.1)
+                trials, _, attempts, top = reopened.snapshot()
+                self.assertEqual([row["status"] for row in trials], ["passed"] * config["budget"], attempts)
+                self.assertEqual(len({row["device"] for row in attempts}), 2)
+                best = reopened.outcome(top["attempt"])
+                self.assertEqual(best["metrics"], {"cost": 1, "latency": 2})
+                self.assertTrue((export(reopened, top["attempt"], root) / "artifact.tar.gz").exists())
+                log = io.BytesIO()
+                reopened.evidence(top["attempt"], "log", log)
+                self.assertIn(b"Evaluated", log.getvalue())
+            finally:
+                for worker, runner in workers:
+                    worker.stop.set()
+                    runner.join(timeout=12)
+                daemon.shutdown()
+                daemon.server_close()
+                thread.join(timeout=3)
+
+    def test_plain_public_bind_and_insecure_remote_credentials_are_rejected(self):
+        with self.assertRaises(ValueError):
+            server(None, "0.0.0.0", 0)
+        with self.assertRaises(ValueError):
+            Client("http://example.com", "a.b")
+
+
+if __name__ == "__main__":
+    unittest.main()

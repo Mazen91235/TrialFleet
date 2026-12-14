@@ -1,0 +1,19 @@
+{
+  "adapter": "mock",
+  "space": {"x": [0, 1, 2, 3], "y": [0, 1, 2]},
+  "seeds": [{"x": 0, "y": 0}, {"x": 3, "y": 2}],
+  "objectives": {
+    "cost": {"direction": "min", "scale": 1, "positive": true},
+    "latency": {"direction": "min", "scale": 2, "positive": true}
+  },
+  "budget": 16,
+  "attempts": 4,
+  "memory_mb": 32,
+  "disk_mb": 64,
+  "seconds": 20,
+  "verify_seconds": 20,
+  "screen": true,
+  "seed": 41,
+  "require_artifact": true,
+  "artifact_limit_mb": 32
+}

@@ -1,0 +1,302 @@
+"""Lease polling and resumable evidence upload for locally configured evaluators."""
+import argparse
+import contextlib
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+from pathlib import Path
+
+from protocol import Client
+from telemetry import Sampler
+
+ROOT = Path(__file__).resolve().parent
+BACKOFF = (30, 60, 120, 240, 480, 960, 1920)
+
+
+def write(path, data):
+    pending = path.with_suffix(".tmp")
+    with pending.open("w", encoding="utf-8") as file:
+        json.dump(data, file, allow_nan=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    pending.replace(path)
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def stamp(pid):
+    if os.name != "nt":
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            return boot + ":" + start
+        except (OSError, IndexError):
+            return None
+    from ctypes import wintypes
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *([ctypes.POINTER(ctypes.c_uint64)] * 4))
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    times = [ctypes.c_uint64() for _ in range(4)]
+    try:
+        if kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
+            return str(times[0].value)
+    finally:
+        kernel.CloseHandle(handle)
+    return None
+
+
+def kill(process):
+    pid = process.get("pid")
+    identity = process.get("stamp")
+    if not pid or not identity or stamp(pid) != identity:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def execute(folder, command):
+    """The evaluator waits for the supervisor to persist its process identity."""
+    for _ in range(100):
+        if (folder / "process.json").exists():
+            break
+        time.sleep(0.05)
+    else:
+        return 125
+    return subprocess.call([*command, str(folder / "request.json")], cwd=folder)
+
+
+@contextlib.contextmanager
+def locked(root):
+    with (root / "worker.lock").open("a+b") as file:
+        file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+class Worker:
+    def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF):
+        self.client = client
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.commands = commands
+        self.limit = limit
+        self.threads = threads
+        self.interval = interval
+        self.backoff = backoff
+        self.stop = threading.Event()
+        self.jobs = {}
+        self.sampler = Sampler()
+        self.reports = {}
+
+    def launch(self, offer):
+        lease = offer["lease"]
+        folder = self.root / lease
+        folder.mkdir(exist_ok=False)
+        write(folder / "request.json", offer)
+        with (folder / "output.log").open("ab", buffering=0) as log:
+            process = subprocess.Popen([sys.executable, str(ROOT / "worker.py"), "_exec", str(folder),
+                                        *self.commands[offer["adapter"]]], cwd=folder, stdout=log,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                       start_new_session=os.name != "nt",
+                                       creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP |
+                                                      subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
+        identity = {"pid": process.pid, "stamp": stamp(process.pid)}
+        if not identity["stamp"]:
+            process.kill()
+            raise RuntimeError("Could not identify evaluator process")
+        write(folder / "process.json", identity)
+        self.jobs[lease] = (process, identity, time.monotonic() + offer["timeout"])
+
+    def interrupt(self, lease, status, reason):
+        process, identity, _ = self.jobs.pop(lease)
+        kill(identity)
+        process.wait(timeout=10)
+        folder = self.root / lease
+        write(folder / "result.json", {"status": status, "reason": reason})
+
+    def recover(self):
+        for request in self.root.glob("*/request.json"):
+            folder = request.parent
+            if (folder / "ack.json").exists():
+                continue
+            record = folder / "process.json"
+            if record.exists():
+                kill(read(record))
+            if not (folder / "result.json").exists():
+                write(folder / "result.json", {"status": "interrupted", "reason": "worker restarted"})
+
+    def upload(self, folder, kind, path, cap=4):
+        if not path.exists():
+            return True
+        checkpoint = folder / (kind + "-offset.json")
+        if (folder / (kind + "-closed.json")).exists():
+            return True
+        offset = read(checkpoint) if checkpoint.exists() else 0
+        with path.open("rb") as file:
+            for _ in range(cap):
+                file.seek(offset)
+                data = file.read(1024 * 1024)
+                if not data:
+                    return True
+                reply = self.client.chunk(folder.name, kind, offset, data)
+                offset = reply["offset"]
+                write(checkpoint, offset)
+                if reply["closed"]:
+                    write(folder / (kind + "-closed.json"), True)
+                    return True
+        return offset >= path.stat().st_size
+
+    def report(self, folder):
+        try:
+            log_done = self.upload(folder, "log", folder / "output.log")
+            result_file = folder / "result.json"
+            if result_file.exists() and not (folder / "ack.json").exists():
+                result = read(result_file)
+                if result.get("status") == "passed":
+                    if not self.upload(folder, "artifact", folder / "artifact.tar.gz"):
+                        return
+                if log_done:
+                    reply = self.client.call("finish", lease=folder.name, result=result)
+                    write(folder / "ack.json", reply)
+        except (OSError, urllib.error.URLError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
+                print(f"Evidence rejected for {folder.name}: {exc.read().decode()}", flush=True)
+
+    def report_ready(self):
+        for lease, thread in list(self.reports.items()):
+            if not thread.is_alive():
+                del self.reports[lease]
+        for request in self.root.glob("*/request.json"):
+            folder = request.parent
+            if folder.name in self.reports or (folder / "ack.json").exists():
+                continue
+            # An evaluator may write result.json shortly before exiting. Publish after reaping it.
+            target = self.upload_running if folder.name in self.jobs else self.report
+            thread = threading.Thread(target=target, args=(folder,), daemon=True)
+            self.reports[folder.name] = thread
+            thread.start()
+
+    def upload_running(self, folder):
+        with contextlib.suppress(OSError, urllib.error.URLError):
+            self.upload(folder, "log", folder / "output.log")
+
+    def reap(self):
+        for lease, (process, _, deadline) in list(self.jobs.items()):
+            code = process.poll()
+            folder = self.root / lease
+            if code is not None:
+                del self.jobs[lease]
+                if not (folder / "result.json").exists():
+                    write(folder / "result.json", {"status": "interrupted",
+                          "reason": f"Evaluator exited {code} without a result"})
+            elif time.monotonic() >= deadline:
+                self.interrupt(lease, "timeout", "Trial exceeded its duration budget")
+
+    def run(self):
+        failures, poll_at = 0, 0
+        valid_until = 0
+        with locked(self.root):
+            self.recover()
+            try:
+                while not self.stop.is_set():
+                    now = time.monotonic()
+                    self.reap()
+                    if now >= valid_until:
+                        for lease in list(self.jobs):
+                            self.interrupt(lease, "interrupted", "Coordinator lease could not be renewed")
+                    if now >= poll_at:
+                        try:
+                            pids = {lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()}
+                            health = self.sampler.sample(self.root, pids, list(self.commands),
+                                                         self.limit, self.threads)
+                            # A finished attempt also needs its lease renewed while its archive uploads.
+                            pending = [file.parent.name for file in self.root.glob("*/result.json")
+                                       if not (file.parent / "ack.json").exists()]
+                            reply = self.client.call("poll", health=health, leases=list(set(pids) | set(pending)))
+                            for lease in reply["cancel"]:
+                                if lease in self.jobs:
+                                    self.interrupt(lease, "interrupted", "Coordinator cancelled the lease")
+                            if reply.get("revoked"):
+                                for report in self.reports.values():
+                                    report.join(timeout=15)
+                                for file in self.root.glob("*/result.json"):
+                                    if not (file.parent / "ack.json").exists():
+                                        self.report(file.parent)
+                                return
+                            valid_until = now + reply["lease_seconds"]
+                            failures, poll_at = 0, now + self.interval
+                            if reply["offer"]:
+                                try:
+                                    self.launch(reply["offer"])
+                                except (OSError, RuntimeError) as exc:
+                                    self.client.call("finish", lease=reply["offer"]["lease"],
+                                                     result={"status": "environment", "reason": str(exc)})
+                        except (OSError, urllib.error.URLError) as exc:
+                            if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+                                raise ValueError("Coordinator rejected the worker credential") from exc
+                            delay = self.backoff[min(failures, len(self.backoff) - 1)]
+                            failures += 1
+                            poll_at = now + delay
+                            print(f"Coordinator unavailable ({exc}); reconnecting in {delay}s", flush=True)
+                    if failures == 0:
+                        self.report_ready()
+                    self.stop.wait(min(self.interval, 0.5))
+            finally:
+                for lease in list(self.jobs):
+                    self.interrupt(lease, "interrupted", "Worker stopped")
+
+
+def main():
+    if sys.argv[1:2] == ["_exec"]:
+        raise SystemExit(execute(Path(sys.argv[2]), sys.argv[3:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", default="http://127.0.0.1:8765")
+    parser.add_argument("--credential-file", required=True, type=Path)
+    parser.add_argument("--ca")
+    parser.add_argument("--windows-python", help="WSL interop path to Windows python.exe for host loopback")
+    parser.add_argument("--state", default="worker-state")
+    parser.add_argument("--adapter", choices=("mock", "ppa"), default="mock")
+    parser.add_argument("--adapter-command", nargs=argparse.REMAINDER,
+                        help="Trusted evaluator argv on this worker, including flags. Put this option last.")
+    parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")
+    parser.add_argument("--slots", type=int, default=1)
+    parser.add_argument("--threads", type=int, default=4)
+    args = parser.parse_args()
+    if args.slots < 1 or args.threads < 1 or bool(args.adapter_command) != bool(args.adapter_name):
+        parser.error("Provide positive threads/slots and both custom adapter arguments together")
+    command = args.adapter_command or [sys.executable, str(ROOT / "evaluate.py"), args.adapter]
+    worker = Worker(Client(args.endpoint, args.credential_file.read_text().strip(), args.ca,
+                           args.windows_python),
+                    args.state, {args.adapter_name or args.adapter: command},
+                    limit=args.slots, threads=args.threads)
+    signal.signal(signal.SIGTERM, lambda *_: worker.stop.set())
+    try:
+        worker.run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
