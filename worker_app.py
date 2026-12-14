@@ -15,7 +15,7 @@ from tkinter import messagebox, ttk
 from desktop_fields import add_field, launch_window, scrollable
 from desktop_tour import Step, Tour, offer, tour_button, walk_tour
 from join import read_code, save_code
-from desktop_runtime import FROZEN, ROOT, hidden_window, state_home, worker_command
+from desktop_runtime import FROZEN, ROOT, hidden_window, kill_tree, spawn_child, state_home, worker_command
 from desktop_theme import dark_theme
 from desktop_updates import VERSION, configure_feed, configure_key, require_latest
 from search import score
@@ -118,7 +118,7 @@ def launch_worker(values, home, session):
     if custom:
         command += ["--adapter-name", adapter, "--adapter-command", *custom["argv"]]
     with log.open("wb", buffering=0) as handle:
-        process = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
+        process = spawn_child(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, creationflags=hidden_window())
     return process, local_root, log, filename
 
@@ -386,12 +386,34 @@ def main():
         return True
 
     def close():
+        """Closing never leaves the worker running: confirm, stop it (interrupting its trials), then exit."""
         nonlocal closing
-        if starting or (running and running[0].poll() is None):
-            if messagebox.askyesno("Close worker", "Stop the worker and close this window?", parent=window):
-                closing = stop()
+        alive = bool(running and running[0].poll() is None)
+        if closing:
+            return
+        if starting or alive:
+            active = len(safe_read(running[1] / (running[3] + ".json")).get("active", [])) if alive else 0
+            text = (f"{active} trial{'s are' if active != 1 else ' is'} running on this computer. Closing "
+                    "interrupts {0}, and the coordinator hands {0} to another worker.".format(
+                        "them" if active != 1 else "it")
+                    if active else "Closing disconnects this computer from the coordinator.")
+            if not messagebox.askyesno("Close TrialFleet Worker", text + "\n\nClose anyway?", icon="warning",
+                                       default="no", parent=window):
+                return
+            closing = True
+            stop()
+            status.set("Stopping the worker…")
+            window.configure(cursor="watch")
+            window.after(10000, force_close)
             return
         window.destroy()
+
+    def force_close():
+        # The worker normally exits within a second of its stop file; never wait forever.
+        if running:
+            kill_tree(running[0])
+        if window.winfo_exists():
+            window.destroy()
 
     start_button = ttk.Button(buttons, text="Start worker", command=start, style="Primary.TButton")
     start_button.pack(side="left")

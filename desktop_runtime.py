@@ -31,3 +31,123 @@ def worker_command():
 def hidden_window():
     import subprocess
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+# Child processes -----------------------------------------------------------------------------------------
+# A desktop app must never leave work running after it closes. Every process an app starts goes through
+# spawn_child: on Windows it joins a job object that the OS ends together with the app (even after a crash);
+# everywhere it is also stopped by stop_children when the app exits normally. The app joins the job itself
+# before its first child starts, so grandchildren (trials, launcher stubs) are covered from their first instant.
+_children = []
+_job = None
+
+
+def _windows_job():
+    global _job
+    if _job is None:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_ulonglong * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        job = kernel32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK (updater)
+        if not job or not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError(ctypes.get_last_error(), "Could not create the child-process job")
+        # The handle stays open for the app's whole life: when the app ends, even by a crash, Windows closes it
+        # and ends every process still in the job.
+        if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+            raise OSError(ctypes.get_last_error(), "Could not join the child-process job")
+        _job = (kernel32, job)
+    return _job
+
+
+def spawn_child(argv, **options):
+    """Start a process that cannot outlive this app."""
+    import atexit
+    import subprocess
+
+    if os.name == "nt":
+        try:
+            _windows_job()
+        except OSError:
+            pass  # stop_children below still ends the process tree on a normal exit
+    else:
+        options.setdefault("start_new_session", True)
+    process = subprocess.Popen(argv, **options)
+    if not _children:
+        atexit.register(stop_children)
+    _children.append(process)
+    return process
+
+
+def outlive_app_flags():
+    """Creation flags for the one process that must survive the app: the update helper."""
+    import subprocess
+    return 0x01000000 if os.name == "nt" and _job is not None else 0  # CREATE_BREAKAWAY_FROM_JOB
+
+
+def kill_tree(process):
+    import signal
+    import subprocess
+
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=15,
+                       creationflags=hidden_window())
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=5)
+        except (ProcessLookupError, PermissionError):
+            return
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def stop_child(process, stop_file=None, timeout=8.0, tick=None):
+    """Ask a worker to stop (it interrupts and reports its trials), then force it if it does not exit."""
+    import time
+
+    if process is None or process.poll() is not None:
+        return
+    if stop_file is not None:
+        try:
+            Path(stop_file).touch()
+        except OSError:
+            pass
+        until = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < until:
+            if tick:
+                tick()
+            time.sleep(0.1)
+    kill_tree(process)
+
+
+def stop_children():
+    for process in list(_children):
+        try:
+            kill_tree(process)
+        except (OSError, ValueError):
+            pass

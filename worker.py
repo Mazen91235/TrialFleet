@@ -341,8 +341,18 @@ class Worker:
                         self.report_ready()
                     self.stop.wait(min(self.interval, 0.5))
             finally:
-                for lease in list(self.jobs):
+                stopped = list(self.jobs)
+                for lease in stopped:
                     self.interrupt(lease, "interrupted", "Worker stopped")
+                # Tell the coordinator now, so it can hand the trials out again at once instead of waiting for
+                # their leases to expire. Bounded: an unreachable coordinator must not hold the app open.
+                reports = [threading.Thread(target=self.report, args=(self.root / lease,), daemon=True)
+                           for lease in stopped]
+                for thread in reports:
+                    thread.start()
+                until = time.monotonic() + 5
+                for thread in reports:
+                    thread.join(max(0, until - time.monotonic()))
                 self.publish_status("Stopped")
 
 
