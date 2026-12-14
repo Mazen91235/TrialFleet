@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Download the PPA Coordinator and Worker desktop apps.">
+  <title>PPA Coordinator</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="release-data.js"></script>
+  <script defer src="downloads.js"></script>
+</head>
+<body data-page="home">
+  <header class="site-header">
+    <nav class="shell" aria-label="Main navigation">
+      <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">◫</span>PPA Coordinator</a>
+      <a href="downloads.html">All downloads <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main class="shell">
+    <section class="hero">
+      <div class="hero-copy">
+        <h1>Run PPA trials across your team’s machines.</h1>
+        <p>Open a campaign on the coordinator. Connect the workers you trust. Compare verified results as trials finish.</p>
+        <a class="text-link" href="#setup">How the apps work together <span aria-hidden="true">↓</span></a>
+      </div>
+      <section class="recommendations" aria-labelledby="suggested-title">
+        <div class="recommendations-head">
+          <h2 id="suggested-title">Downloads</h2>
+          <p id="platform" aria-live="polite">Checking available builds…</p>
+        </div>
+        <div id="suggested" class="recommended-list"></div>
+        <a class="all-link" href="downloads.html">View packages for every platform <span aria-hidden="true">→</span></a>
+      </section>
+    </section>
+    <section class="workflow" id="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">From campaign to results</h2>
+      <div class="workflow-grid">
+        <article>
+          <h3>Open a campaign</h3>
+          <p>Choose a campaign JSON and a local results database. Your worker registry carries over when you switch campaigns.</p>
+        </article>
+        <article>
+          <h3>Qualify workers</h3>
+          <p>Give each worker its own credential. A 25 ns baseline check qualifies the device for the pinned course flow.</p>
+        </article>
+        <article>
+          <h3>Review the results</h3>
+          <p>Follow active trials and their logs, then export a verified build and its metrics from the coordinator.</p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <footer class="shell"><span>Windows and Linux desktop apps</span><a href="downloads.html#updates">Updates and requirements</a></footer>
+</body>
+</html>

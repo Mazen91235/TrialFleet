@@ -14,6 +14,7 @@ from pathlib import Path
 
 from protocol import Client
 from telemetry import Sampler
+from desktop_runtime import FROZEN
 
 ROOT = Path(__file__).resolve().parent
 BACKOFF = (30, 60, 120, 240, 480, 960, 1920)
@@ -96,7 +97,8 @@ def locked(root, filename="worker.lock"):
 
 
 class Worker:
-    def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF):
+    def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF,
+                 status_file=None, stop_file=None):
         self.client = client
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -109,15 +111,27 @@ class Worker:
         self.jobs = {}
         self.sampler = Sampler()
         self.reports = {}
+        self.status_file = status_file
+        self.stop_file = stop_file
+        self.health = {}
+
+    def publish_status(self, state, message="", retry_at=None):
+        if self.status_file:
+            write(self.status_file, {"state": state, "message": message, "retry_at": retry_at,
+                                     "updated": time.time(), "health": self.health, "active": list(self.jobs)})
+
+    def sample_health(self, pids):
+        self.health = self.sampler.sample(self.root, pids, list(self.commands), self.limit, self.threads)
+        return self.health
 
     def launch(self, offer):
         lease = offer["lease"]
         folder = self.root / lease
         folder.mkdir(exist_ok=False)
         write(folder / "request.json", offer)
+        wrapper = [sys.executable, "worker", "_exec"] if FROZEN else [sys.executable, str(ROOT / "worker.py"), "_exec"]
         with (folder / "output.log").open("ab", buffering=0) as log:
-            process = subprocess.Popen([sys.executable, str(ROOT / "worker.py"), "_exec", str(folder),
-                                        *self.commands[offer["adapter"]]], cwd=folder, stdout=log,
+            process = subprocess.Popen([*wrapper, str(folder), *self.commands[offer["adapter"]]], cwd=folder, stdout=log,
                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                        start_new_session=os.name != "nt",
                                        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP |
@@ -220,8 +234,9 @@ class Worker:
         check_reconnect_at = 0
         with locked(self.root):
             self.recover()
+            self.publish_status("Connecting")
             try:
-                while not self.stop.is_set():
+                while not self.stop.is_set() and not (self.stop_file and self.stop_file.exists()):
                     now = time.monotonic()
                     self.reap()
                     if now >= valid_until:
@@ -232,13 +247,15 @@ class Worker:
                         with contextlib.suppress(OSError):
                             if self.client.call("reconnect")["retry"]:
                                 poll_at = now
+                        if self.status_file:
+                            self.sample_health({lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()})
+                            self.publish_status("Backoff", retry_at=time.time() + max(0, poll_at - time.monotonic()))
                         now = time.monotonic()
                         check_reconnect_at = now + self.interval
                     if now >= poll_at:
                         try:
                             pids = {lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()}
-                            health = self.sampler.sample(self.root, pids, list(self.commands),
-                                                         self.limit, self.threads)
+                            health = self.sample_health(pids)
                             # A finished attempt also needs its lease renewed while its archive uploads.
                             pending = [file.parent.name for file in self.root.glob("*/result.json")
                                        if not (file.parent / "ack.json").exists()]
@@ -261,6 +278,7 @@ class Worker:
                                 except (OSError, RuntimeError) as exc:
                                     self.client.call("finish", lease=reply["offer"]["lease"],
                                                      result={"status": "environment", "reason": str(exc)})
+                            self.publish_status("Online")
                         except (OSError, urllib.error.URLError) as exc:
                             if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
                                 raise ValueError("Coordinator rejected the worker credential") from exc
@@ -268,6 +286,7 @@ class Worker:
                             failures += 1
                             poll_at = now + delay
                             check_reconnect_at = now + self.interval
+                            self.publish_status("Backoff", str(exc), time.time() + delay)
                             print(f"Coordinator unavailable ({exc}); reconnecting in {delay}s", flush=True)
                     if failures == 0:
                         self.report_ready()
@@ -275,16 +294,21 @@ class Worker:
             finally:
                 for lease in list(self.jobs):
                     self.interrupt(lease, "interrupted", "Worker stopped")
+                self.publish_status("Stopped")
 
 
-def main():
-    if sys.argv[1:2] == ["_exec"]:
-        raise SystemExit(execute(Path(sys.argv[2]), sys.argv[3:]))
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_exec"]:
+        raise SystemExit(execute(Path(argv[1]), argv[2:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default="http://127.0.0.1:8765")
     parser.add_argument("--credential-file", required=True, type=Path)
     parser.add_argument("--ca")
     parser.add_argument("--windows-python", help="WSL interop path to Windows python.exe for host loopback")
+    parser.add_argument("--windows-relay", help=argparse.SUPPRESS)
+    parser.add_argument("--status-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--state", default="worker-state")
     parser.add_argument("--adapter", choices=("mock", "ppa"), default="mock")
     parser.add_argument("--adapter-command", nargs=argparse.REMAINDER,
@@ -292,14 +316,15 @@ def main():
     parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--threads", type=int, default=4)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.slots < 1 or args.threads < 1 or bool(args.adapter_command) != bool(args.adapter_name):
         parser.error("Provide positive threads/slots and both custom adapter arguments together")
-    command = args.adapter_command or [sys.executable, str(ROOT / "evaluate.py"), args.adapter]
+    command = args.adapter_command or ([sys.executable, "evaluate", args.adapter] if FROZEN
+                                       else [sys.executable, str(ROOT / "evaluate.py"), args.adapter])
     worker = Worker(Client(args.endpoint, args.credential_file.read_text().strip(), args.ca,
-                           args.windows_python),
+                           args.windows_python, args.windows_relay),
                     args.state, {args.adapter_name or args.adapter: command},
-                    limit=args.slots, threads=args.threads)
+                    limit=args.slots, threads=args.threads, status_file=args.status_file, stop_file=args.stop_file)
     signal.signal(signal.SIGTERM, lambda *_: worker.stop.set())
     try:
         worker.run()

@@ -1,5 +1,7 @@
 __pycache__/
 .venv/
+.build/
+dist/
 .state/
 worker-state/
 *.token

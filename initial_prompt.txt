@@ -1,5 +1,7 @@
 Set up this machine as a worker for our team's Systolic Convolution Accelerator PPA campaign. Do the setup and short checks yourself in the current environment. Reuse working installations. Ask the machine owner only for access, approval, or information you cannot discover locally.
 
+If the Worker desktop package is available, the operator can use its Connection tab instead of leaving a shell open. Use the same endpoint, credential file, evaluator, and persistent state directory described below. Choose PPA (WSL2) on a Windows desktop for real course jobs. The Linux toolchain and preflight still apply. Use the Monitor tab to verify the connection, active trial, and results.
+
 Project and scope
 
 The team coordinator chooses configurations and sends trial leases. This machine runs the assigned evaluator and reports resource samples, logs, results, and verified artifacts. The PPA campaign minimizes reference workload time, standard-cell plus macro area, and energy. The coordinator accepts a winner only after the required verification. Install and connect only this worker. Leave the search campaign, accelerator RTL, submission files, coordinator settings, and Git history to the team.

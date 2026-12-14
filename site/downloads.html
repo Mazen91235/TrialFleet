@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="All PPA Coordinator and Worker packages for Windows and Linux.">
+  <title>Downloads · PPA Coordinator</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="release-data.js"></script>
+  <script defer src="downloads.js"></script>
+</head>
+<body data-page="downloads">
+  <header class="site-header">
+    <nav class="shell" aria-label="Main navigation">
+      <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">◫</span>PPA Coordinator</a>
+      <a href="downloads.html" aria-current="page">All downloads</a>
+    </nav>
+  </header>
+  <main class="shell download-page">
+    <h1>Downloads</h1>
+    <p id="platform" aria-live="polite">Checking available builds…</p>
+    <div id="downloads" class="platform-list"></div>
+    <section id="updates" class="install">
+      <h2>Install and update</h2>
+      <p>Extract the whole archive and open the Coordinator or Worker executable inside. When updating, close the old app before opening the new one. The apps store campaign and worker data outside the extracted folder.</p>
+      <p>Set the <a href="releases.json">release feed</a> in either app to receive update notifications when you select <strong>Check for updates</strong>.</p>
+      <p>Real PPA work uses the pinned Linux toolchain. On Windows, the Worker app can run the evaluator in WSL2. Use the built-in mock evaluator to try both apps without the course tools.</p>
+    </section>
+  </main>
+  <footer class="shell"><span>Windows and Linux desktop apps</span><a href="index.html">Back to overview</a></footer>
+</body>
+</html>
