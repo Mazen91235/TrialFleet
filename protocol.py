@@ -61,6 +61,8 @@ def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
                 data = json.loads(self.rfile.read(size))
                 if self.path == "/poll":
                     result = store.poll(device, data["health"], data["leases"])
+                elif self.path == "/reconnect":
+                    result = {"retry": store.reconnect_requested(device)}
                 elif self.path == "/chunk":
                     result = store.upload(device, data["lease"], data["kind"], data["offset"],
                                           base64.b64decode(data["data"], validate=True))
@@ -101,21 +103,23 @@ class Client:
                                                   RejectRedirects())
 
     def call(self, operation, **data):
+        timeout = 2 if operation == "reconnect" else 12
         if self.windows_python:
-            return self.windows_call(operation, data)
+            return self.windows_call(operation, data, timeout)
         request = urllib.request.Request(self.endpoint + "/" + operation, json.dumps(data).encode(),
                                          {"Authorization": "Bearer " + self.credential,
                                           "Content-Type": "application/json"})
-        with self.opener.open(request, timeout=12) as response:
+        with self.opener.open(request, timeout=timeout) as response:
             return json.load(response)
 
-    def windows_call(self, operation, data):
+    def windows_call(self, operation, data, timeout):
         """WSL interop sends a worker request to the Windows host's loopback."""
         try:
             output = subprocess.run([self.windows_python, "-I", "-c", WINDOWS_LOOPBACK],
                                     input=json.dumps({"endpoint": self.endpoint, "operation": operation,
-                                                      "credential": self.credential, "data": data}),
-                                    cwd="/mnt/c", encoding="utf-8", capture_output=True, timeout=16,
+                                                      "credential": self.credential, "data": data,
+                                                      "timeout": timeout}),
+                                    cwd="/mnt/c", encoding="utf-8", capture_output=True, timeout=timeout + 4,
                                     check=True)
             response = json.loads(output.stdout)
         except (ValueError, subprocess.SubprocessError) as exc:
@@ -147,7 +151,7 @@ data = json.load(sys.stdin)
 endpoint = urllib.parse.urlparse(data["endpoint"])
 if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1":
     raise ValueError("Expected Windows loopback")
-if data["operation"] not in ("poll", "chunk", "finish"):
+if data["operation"] not in ("poll", "chunk", "finish", "reconnect"):
     raise ValueError("Unknown operation")
 origin = f"http://127.0.0.1:{endpoint.port or 80}"
 request = urllib.request.Request(origin + "/" + data["operation"], json.dumps(data["data"]).encode(),
@@ -155,7 +159,7 @@ request = urllib.request.Request(origin + "/" + data["operation"], json.dumps(da
                                   "Content-Type": "application/json"})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirects())
 try:
-    with opener.open(request, timeout=12) as response:
+    with opener.open(request, timeout=data["timeout"]) as response:
         result = {"code": response.status, "body": response.read().decode("utf-8")}
 except urllib.error.HTTPError as response:
     result = {"code": response.code, "body": response.read().decode("utf-8", errors="replace")}

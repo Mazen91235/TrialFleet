@@ -193,14 +193,23 @@ class CoordinatorTests(unittest.TestCase):
         self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
         self.store.setting("paused", False)
         self.assertIsNone(self.offer(self.second, health=health))
+        self.store.request_reconnect(self.first)
+        self.store.request_reconnect(self.first)
+        self.now += 40
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
+        self.assertTrue(self.store.reconnect_requested(self.first))
+        self.assertFalse(self.store.reconnect_requested(self.second))
+        newcomer, _ = self.store.enroll("replacement")
+        self.assertIsNone(self.offer(newcomer, health=health))
+        changed_health = dict(health, platform="after reboot", threads=3)
         for clock in (20, 18, 17):
-            job = self.offer(health=health)
+            job = self.offer(health=changed_health)
             self.assertEqual(job["params"], {"CLOCK_PERIOD": clock})
             self.store.finish(self.first, job["lease"], {"status": "failed"})
+        self.assertFalse(self.store.reconnect_requested(self.first))
         self.assertIsNone(self.offer(health=health))
-        self.assertIsNone(self.offer(health=dict(health, ppa_environment="changed")))
-        first_device = next(row for row in self.store.snapshot()[1] if row["id"] == self.first)
-        self.assertEqual(first_device["qualification"]["status"], "retest")
+        machines = {row["id"]: row["qualification"]["status"] for row in self.store.snapshot()[1]}
+        self.assertEqual(machines, {self.first: "passed", self.second: "failed", newcomer: "untested"})
         self.store.queue_qualification(self.first)
         retest = self.offer(health=health)
         self.now += 21
@@ -215,6 +224,61 @@ class CoordinatorTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def test_reconnect_button_request_interrupts_backoff_for_only_the_selected_worker(self):
+        class InitiallyOffline(Client):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.checked = threading.Event()
+                self.polls = 0
+
+            def call(self, operation, **data):
+                if operation == "poll":
+                    self.polls += 1
+                    if self.polls == 1:
+                        raise OSError("initial outage")
+                result = super().call(operation, **data)
+                if operation == "reconnect":
+                    self.checked.set()
+                return result
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            store = Store(root / "campaign.sqlite", load_campaign(ROOT / "campaigns/mock.json"))
+            device, token = store.enroll("returning worker")
+            other, other_token = store.enroll("different worker")
+            with server(store, port=0) as api:
+                listener = threading.Thread(target=api.serve_forever, daemon=True)
+                listener.start()
+                origin = f"http://127.0.0.1:{api.server_port}"
+                client = InitiallyOffline(origin, f"{device}.{token}")
+                worker = Worker(client, root / "worker", {"mock": []}, interval=.12, backoff=(60,))
+                runner = threading.Thread(target=worker.run, daemon=True)
+                runner.start()
+                try:
+                    self.assertTrue(client.checked.wait(timeout=6))
+                    self.assertEqual(client.polls, 1)
+                    self.assertIsNone(next(row for row in store.snapshot()[1] if row["id"] == device)["seen"])
+                    store.request_reconnect(device)
+                    self.assertFalse(Client(origin, f"{other}.{other_token}").call("reconnect")["retry"])
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        Client(origin, f"{device}.invalid").call("reconnect")
+                    self.assertEqual(rejected.exception.code, 401)
+                    until = time.monotonic() + 6
+                    while time.monotonic() < until:
+                        returning = next(row for row in store.snapshot()[1] if row["id"] == device)
+                        if returning["seen"] is not None:
+                            break
+                        time.sleep(.05)
+                    self.assertIsNotNone(returning["seen"])
+                    self.assertGreaterEqual(client.polls, 2)
+                    self.assertFalse(returning["reconnect_pending"])
+                    self.assertEqual(store.snapshot()[0], [])
+                finally:
+                    worker.stop.set()
+                    runner.join(timeout=5)
+                    api.shutdown()
+                    listener.join(timeout=3)
+
     def test_mock_worker_runs_qualification_over_http_while_dispatch_paused(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             root = Path(temp)
