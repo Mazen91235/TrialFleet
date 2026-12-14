@@ -2,6 +2,27 @@
 
 Run a finite experiment campaign across your machine and teammates’ machines. The coordinator proposes trials, allocates leases, stores results and publishes a Pareto front. Workers execute a locally configured evaluator and return resource telemetry, logs and artifacts.
 
+## Desktop downloads and updates
+
+The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x64 TAR.GZ packages. Extract the whole archive and run its main executable. The helper engine and runtime folders stay beside it. The Linux packages are built on Ubuntu 24.04. Windows runs the mock workload locally and can launch PPA in WSL2 with the course tools and Python installed there. The Linux GUI runs PPA with an existing Linux course installation and system Python.
+
+The Coordinator launcher browses for a campaign JSON, results database, shared worker registry, and an optional trusted Python policy. A policy defines `propose(campaign, trials, now, candidates)` and returns `(parameters, phase)` or `None`. Candidates are pairs of a configuration fingerprint and its parameter dictionary. Keep the policy quick and deterministic. The coordinator checks proposals against the configured space, phase, deadline, and trials already assigned. Changing the policy file requires a fresh results database. From source, run `python coordinator_app.py` or `python worker_app.py`.
+
+The Worker launcher takes an endpoint, a local device credential file, and a worker state directory. On Windows choose **PPA (WSL2)** for course runs and specify the Ubuntu distribution and accelerator checkout. Enable the Windows loopback bridge only when reaching the coordinator on the same Windows host through WSL NAT. The **Monitor** tab shows the execution environment, current jobs, local best verified result, and attempt logs. A token can be explicitly revealed from **View credential**.
+
+Desktop app data defaults to `%LOCALAPPDATA%\PPA Coordinator` on Windows and `$XDG_STATE_HOME/ppa-coordinator` or `~/.local/state/ppa-coordinator` on Linux. If workers are already enrolled through the source app, select its existing `Agent/.state/workers.sqlite` in the Coordinator launcher instead of creating a new registry. Choose existing files when resuming a campaign. Windows WSL worker state defaults to the Linux user's home filesystem.
+
+To make a release, update `VERSION` and run the following on each build OS:
+
+```bash
+python -m pip install -r requirements-build.txt
+python build_desktop.py native --feed https://YOUR-DOWNLOAD-HOST/releases.json
+```
+
+Use the private repo’s **Desktop packages** workflow for both builds and a combined site artifact, or bring the generated platform folders from each machine together under `dist/` and run `python build_desktop.py site`. This assembles `dist/site/`, including the checksummed package archives and `releases.json`. Publish that directory on your chosen HTTPS static host. Host the versioned archives alongside the manifest, keep the same manifest URL across releases, and publish the new manifest once all archives are available. Leave off `--feed` for local or undistributed builds. The apps also accept a feed you enter yourself. Closing the running apps and extracting the new archives preserves credentials and campaign state. The apps check for updates and open the matching download on request.
+
+To preview the download site locally, run `python -m http.server 8000 --bind 127.0.0.1 --directory dist/site` and open `http://127.0.0.1:8000`. That local preview can also be used as an update feed at `http://127.0.0.1:8000/releases.json`.
+
 ## Quick demo
 
 Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal and the PPA adapter. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.

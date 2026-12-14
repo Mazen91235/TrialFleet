@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from worker import read, write
+from desktop_runtime import FROZEN
 
 PDK_REVISION = "8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
 SOURCE = ("rtl", "config", "model", "scripts", "tb", "tests", "run.py", "collect.py", "results.csv")
@@ -93,6 +94,13 @@ def tools():
     return repo, root, env, lane, identity
 
 
+def course_python():
+    python = shutil.which("python3") if FROZEN else sys.executable
+    if not python:
+        raise EnvironmentError("Install Python 3 on the Linux PPA worker")
+    return python
+
+
 def preflight(revision):
     repo, root, env, lane, identity = tools()
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -153,7 +161,7 @@ def validate_layout(course, final, period, cases, run, jobs):
     if not clean:
         return dict(report("failed", "Course signoff checks failed"), checks=checks)
     netlist = final / "nl" / "conv_accel.nl.v"
-    if not netlist.is_file() or run([sys.executable, "scripts/sim.py", "--gls", str(netlist),
+    if not netlist.is_file() or run([course_python(), "scripts/sim.py", "--gls", str(netlist),
                                     "--jobs", str(jobs), *cases]):
         return dict(report("failed", "Gate-level workload failed"), checks=checks)
     return {"status": "passed", "metrics": course.ppa(metrics, course.ref_cycles(False)), "checks": checks}
@@ -167,7 +175,7 @@ def verify_baseline(revision, final):
         def run(argv):
             return subprocess.call(argv, cwd=source, env=env, timeout=240)
 
-        if run([sys.executable, "scripts/sim.py", "--jobs", "1", "tests/ppa"]):
+        if run([course_python(), "scripts/sim.py", "--jobs", "1", "tests/ppa"]):
             raise ValueError("Base RTL reference workload failed")
         result = validate_layout(course, final.resolve(), 25, ["tests/public/p1"], run, 1)
         print(json.dumps(result, indent=2))
@@ -188,7 +196,7 @@ def smoke_flow(revision):
     repo, root, env, lane, _ = preflight(revision)
     with tempfile.TemporaryDirectory(prefix="agent-flow-smoke-") as folder:
         source, _ = stage_source(repo, revision, Path(folder))
-        subprocess.run([sys.executable, "scripts/fix_sram_lib.py", "--check"], check=True,
+        subprocess.run([course_python(), "scripts/fix_sram_lib.py", "--check"], check=True,
                        cwd=source, env=env, timeout=30)
         command = flow_command(root, "agent_smoke", 2)
         subprocess.run(lane([*command, "--to", "Verilator.Lint"]), check=True,
@@ -215,14 +223,14 @@ def ppa(request, folder):
                 sys.stdout.buffer.flush()
             return process.wait()
 
-    if run([sys.executable, "scripts/fix_sram_lib.py"]):
+    if run([course_python(), "scripts/fix_sram_lib.py"]):
         return report("environment", "Could not prepare the pinned PDK's SRAM libraries")
     verify = request["phase"] == "verify"
     if verify:
         jobs = str(request["threads"])
         before = oom_counter()
-        code = (run([sys.executable, "scripts/run_unit.py"]) or
-                run([sys.executable, "scripts/sim.py", "--jobs", jobs, *course.TESTS]))
+        code = (run([course_python(), "scripts/run_unit.py"]) or
+                run([course_python(), "scripts/sim.py", "--jobs", jobs, *course.TESTS]))
         if code:
             after = oom_counter()
             status = "oom" if before is not None and after is not None and after > before else "failed"
@@ -292,19 +300,25 @@ def mock(request, folder):
     return result
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "preflight":
-        preflight(sys.argv[2])
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    mode, argument = argv[:2]
+    if mode == "preflight":
+        preflight(argument)
         raise SystemExit(0)
-    if sys.argv[1] == "verify-baseline":
-        raise SystemExit(verify_baseline(sys.argv[2], Path(sys.argv[3])))
-    if sys.argv[1] == "smoke-flow":
-        raise SystemExit(smoke_flow(sys.argv[2]))
-    request_file = Path(sys.argv[2])
+    if mode == "verify-baseline":
+        raise SystemExit(verify_baseline(argument, Path(argv[2])))
+    if mode == "smoke-flow":
+        raise SystemExit(smoke_flow(argument))
+    request_file = Path(argument)
     try:
-        result = {"ppa": ppa, "mock": mock}[sys.argv[1]](read(request_file), request_file.parent)
+        result = {"ppa": ppa, "mock": mock}[mode](read(request_file), request_file.parent)
     except (EnvironmentError, OSError, subprocess.SubprocessError) as exc:
         result = report("environment", str(exc))
     except (ValueError, KeyError) as exc:
         result = report("failed", str(exc))
     write(request_file.with_name("result.json"), result)
+
+
+if __name__ == "__main__":
+    main()

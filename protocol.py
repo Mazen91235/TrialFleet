@@ -85,7 +85,7 @@ def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
 
 
 class Client:
-    def __init__(self, endpoint, credential, ca=None, windows_python=None):
+    def __init__(self, endpoint, credential, ca=None, windows_python=None, windows_relay=None):
         url = urllib.parse.urlparse(endpoint)
         if (url.scheme != "https" and (url.scheme != "http" or not loopback(url.hostname))) or not url.netloc:
             raise ValueError("Use HTTPS or a loopback HTTP endpoint carried inside a tunnel")
@@ -93,8 +93,11 @@ class Client:
             raise ValueError("Expected a coordinator origin without credentials or path")
         self.endpoint = endpoint.rstrip("/")
         self.credential = credential
-        self.windows_python = windows_python
-        if windows_python and (url.scheme != "http" or url.hostname != "127.0.0.1" or
+        if windows_python and windows_relay:
+            raise ValueError("Choose one Windows loopback relay")
+        self.relay = ([windows_relay, "loopback"] if windows_relay else
+                      [windows_python, "-I", "-c", WINDOWS_LOOPBACK] if windows_python else None)
+        if self.relay and (url.scheme != "http" or url.hostname != "127.0.0.1" or
                                os.name == "nt" or not Path("/mnt/c").is_dir()):
             raise ValueError("The WSL bridge requires a Windows Python executable and http://127.0.0.1")
         context = ssl.create_default_context(cafile=ca)
@@ -104,7 +107,7 @@ class Client:
 
     def call(self, operation, **data):
         timeout = 2 if operation == "reconnect" else 12
-        if self.windows_python:
+        if self.relay:
             return self.windows_call(operation, data, timeout)
         request = urllib.request.Request(self.endpoint + "/" + operation, json.dumps(data).encode(),
                                          {"Authorization": "Bearer " + self.credential,
@@ -115,7 +118,7 @@ class Client:
     def windows_call(self, operation, data, timeout):
         """WSL interop sends a worker request to the Windows host's loopback."""
         try:
-            output = subprocess.run([self.windows_python, "-I", "-c", WINDOWS_LOOPBACK],
+            output = subprocess.run(self.relay,
                                     input=json.dumps({"endpoint": self.endpoint, "operation": operation,
                                                       "credential": self.credential, "data": data,
                                                       "timeout": timeout}),

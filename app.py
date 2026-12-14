@@ -2,10 +2,12 @@
 import argparse
 import contextlib
 import csv
+import hashlib
 import io
 import json
 import os
 import queue
+import runpy
 import subprocess
 import sys
 import threading
@@ -14,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 from protocol import server
+from desktop_runtime import hidden_window, worker_command
 from records import export, journal
 from search import frontier, load_campaign, vector
 from store import Store
@@ -56,66 +59,13 @@ def desktop(store, args, coordinator, errors):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    from desktop_theme import dark_theme
+
     window = tk.Tk()
     window.title("PPA Coordinator")
     window.geometry("1200x790")
     window.minsize(850, 620)
-    navy = "#0d1626"
-    panel_color = "#152237"
-    field = "#101b2d"
-    raised = "#1d2d45"
-    border = "#344862"
-    ink = "#e7eef8"
-    muted = "#b0c0d6"
-    accent = "#8bc5ff"
-    selection = "#284e78"
-    window.configure(bg=navy)
-    style = ttk.Style(window)
-    style.theme_use("clam")
-    style.configure(".", background=navy, foreground=ink, bordercolor=border,
-                    lightcolor=border, darkcolor=border, focuscolor=accent)
-    style.configure("TFrame", background=navy)
-    style.configure("Panel.TFrame", background=panel_color)
-    style.configure("Panel.TLabel", background=panel_color)
-    style.configure("Muted.TLabel", foreground=muted)
-    style.configure("Muted.Panel.TLabel", foreground=muted)
-    style.configure("TLabelFrame", background=panel_color, borderwidth=1, relief="solid")
-    style.configure("TLabelFrame.Label", background=panel_color, foreground=accent,
-                    font=("Segoe UI", 10, "bold"))
-    style.configure("Treeview", background=field, fieldbackground=field, rowheight=29,
-                    borderwidth=1, font=("Segoe UI", 10))
-    style.configure("Treeview.Heading", background=raised, foreground=ink, relief="flat",
-                    font=("Segoe UI", 10, "bold"), padding=(8, 6))
-    style.map("Treeview.Heading", background=[("active", "#263b56")])
-    style.map("Treeview", background=[("selected", selection)], foreground=[("selected", "#ffffff")])
-    style.configure("TButton", background=raised, padding=(10, 6), borderwidth=1)
-    style.map("TButton", background=[("disabled", panel_color), ("pressed", "#253a54"),
-                                     ("active", "#293e5a")],
-              foreground=[("disabled", "#8193ad")], bordercolor=[("focus", accent)])
-    style.configure("Primary.TButton", background="#25598d", foreground="#ffffff")
-    style.map("Primary.TButton", background=[("disabled", panel_color), ("pressed", "#224c75"),
-                                             ("active", "#316ba3")])
-    style.configure("TCheckbutton", background=panel_color, indicatorbackground=field,
-                    indicatorforeground=ink, padding=(0, 3))
-    style.map("TCheckbutton", background=[("active", raised)],
-              indicatorbackground=[("selected", selection)])
-    style.configure("TEntry", fieldbackground=field, insertcolor=ink, padding=(8, 6),
-                    selectbackground=selection, selectforeground=ink)
-    style.map("TEntry", bordercolor=[("focus", accent)])
-    style.configure("TNotebook", background=navy, borderwidth=1, tabmargins=(0, 0, 0, 0))
-    style.configure("TNotebook.Tab", background=field, foreground=muted, padding=(14, 8))
-    style.map("TNotebook.Tab", background=[("selected", raised), ("active", panel_color)],
-              foreground=[("selected", ink)])
-    style.configure("Vertical.TScrollbar", background=border, troughcolor=field,
-                    arrowcolor=muted, gripcount=0)
-    style.map("Vertical.TScrollbar", background=[("active", "#496586")])
-
-    def text_widget(parent, **options):
-        return tk.Text(parent, bg=field, fg=ink, insertbackground=ink,
-                       selectbackground=selection, selectforeground="#ffffff",
-                       highlightbackground=border, highlightcolor=accent,
-                       highlightthickness=1, bd=0, **options)
-
+    style, text_widget, navy, field, ink = dark_theme(window)
     outer = ttk.Frame(window, padding=18)
     outer.pack(fill="both", expand=True)
     bar = ttk.Frame(outer)
@@ -382,9 +332,9 @@ def desktop(store, args, coordinator, errors):
         if args.cert or args.bind != "127.0.0.1":
             set_status("Use Add device instructions for this coordinator endpoint.")
             return
-        args_list = [sys.executable, str(ROOT / "worker.py"), "--credential-file", str(token.resolve()),
+        args_list = [*worker_command(), "--credential-file", str(token.resolve()),
                      "--state", str(folder.resolve()), "--endpoint", f"http://127.0.0.1:{args.port}"]
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        flags = hidden_window()
         if local_process[0] and local_process[0].poll() is None:
             set_status("Local worker is already running.")
             return
@@ -544,7 +494,7 @@ def desktop(store, args, coordinator, errors):
     window.mainloop()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign", type=Path, default=ROOT / "campaigns/mock.json")
     parser.add_argument("--db", type=Path, default=ROOT / ".state/mock.sqlite")
@@ -554,10 +504,17 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--cert")
     parser.add_argument("--key")
+    parser.add_argument("--policy", type=Path, help="Trusted local Python proposal function")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--gui-smoke", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     campaign = load_campaign(args.campaign)
+    policy = None
+    if args.policy:
+        campaign["policy_sha256"] = hashlib.sha256(args.policy.read_bytes()).hexdigest()
+        policy = runpy.run_path(str(args.policy)).get("propose")
+        if not callable(policy):
+            raise ValueError("The policy file must define propose(campaign, trials, now, candidates)")
     registry = args.workers_db.resolve()
     registry.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -565,7 +522,7 @@ def main():
             stack.enter_context(locked(registry.parent, registry.name + ".lock"))
         except (BlockingIOError, PermissionError) as exc:
             parser.error(f"The worker registry is already open or inaccessible: {exc}")
-        store = Store(args.db, campaign, workers_path=registry)
+        store = Store(args.db, campaign, workers_path=registry, policy=policy)
         run_coordinator(store, args)
 
 

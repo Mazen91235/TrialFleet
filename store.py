@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class Store:
-    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None):
+    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None, policy=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_path = Path(workers_path).resolve() if workers_path is not None else None
@@ -57,6 +57,7 @@ class Store:
             self.workers_path.parent.mkdir(parents=True, exist_ok=True)
         self.registry = "workers" if self.workers_path else "main"
         self.campaign = campaign
+        self.policy = policy
         self.clock = clock
         self.lease_seconds = lease_seconds
         spec = campaign.get("qualification")
@@ -295,7 +296,7 @@ class Store:
             if eligible:
                 trial = eligible[0]
             else:
-                proposal = propose(self.campaign, trials, now, self.candidates)
+                proposal = self.proposal(trials, now)
                 if not proposal:
                     return reply
                 params, phase = proposal
@@ -310,6 +311,31 @@ class Store:
             reply["offer"] = self.assign(db, device, trial, slots, threads, now)
             return reply
 
+    def proposal(self, trials, now):
+        if self.policy is None:
+            return propose(self.campaign, trials, now, self.candidates)
+        if len(trials) >= self.campaign["budget"]:
+            return None
+        deadline = self.campaign.get("deadline_epoch", math.inf)
+        if now + min(self.duration("verify"), self.duration("screen")) > deadline:
+            return None
+        # Deep-copy inputs so a policy cannot mutate the live campaign or candidate cache.
+        try:
+            proposed = self.policy(*json.loads(encode([self.campaign, trials, now, self.candidates])))
+            if proposed is None:
+                return None
+            params, phase = proposed
+            valid_phases = {"screen", "verify"} if self.campaign.get("screen") else {"verify"}
+            if phase not in valid_phases or params not in dict(self.candidates).values():
+                raise ValueError("Proposal outside the configured search space")
+            if any(row["phase"] == phase and row["params"] == params for row in trials):
+                raise ValueError("Proposal has already been tried")
+            if now + self.duration(phase) > deadline:
+                return None
+            return params, phase
+        except Exception as exc:
+            raise ValueError(f"Search policy failed: {exc}") from exc
+
     def assign(self, db, device, trial, slots, threads, now):
         lease = secrets.token_hex(16)
         qualify = trial["phase"] == "qualify"
@@ -321,7 +347,8 @@ class Store:
                       VALUES (?,?,?,'running',?,?,?,?)""",
                    (lease, trial["id"], device, now, now + self.lease_seconds, slots, threads))
         db.execute(f"UPDATE {schema}.trials SET status='running' WHERE id=?", (trial["id"],))
-        offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads,
+        offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads, assigned_at=now,
+                     objectives=self.campaign["objectives"], campaign=fingerprint(self.campaign),
                      timeout=self.duration(trial["phase"]))
         if qualify:
             offer.update(phase="verify", qualification=True, settings=self.campaign["qualification"]["settings"])
