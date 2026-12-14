@@ -1,5 +1,6 @@
 """PPA coordinator desktop and headless entry points."""
 import argparse
+import contextlib
 import csv
 import io
 import json
@@ -16,6 +17,7 @@ from protocol import server
 from records import export, journal
 from search import frontier, load_campaign, vector
 from store import Store
+from worker import locked
 
 ROOT = Path(__file__).resolve().parent
 
@@ -34,6 +36,7 @@ Local or SSH-tunneled workers use http://127.0.0.1:8765. Workers connecting dire
 
 def start_service(store, args):
     coordinator = server(store, args.bind, args.port, args.cert, args.key)
+    coordinator.daemon_threads = False
     threading.Thread(target=coordinator.serve_forever, daemon=True).start()
     return coordinator
 
@@ -257,9 +260,7 @@ def desktop(store, args, coordinator, errors):
             data = store.outcome(lease)
             stream = io.BytesIO()
             store.evidence(lease, "log", stream, tail_bytes=28000)
-            with store.connect() as db:
-                events = [dict(row) for row in db.execute(
-                    "SELECT at,message FROM events WHERE attempt=? ORDER BY id", (lease,))]
+            events = store.attempt_events(lease)
             return json.dumps(dict(data, events=events), indent=2) + "\n\nRecent log\n\n" + stream.getvalue().decode(
                 "utf-8", errors="replace")
 
@@ -370,7 +371,8 @@ def desktop(store, args, coordinator, errors):
         set_status(f"Queued qualification {trial} for {name}. It can run while dispatch is paused.")
 
     def start_mock_worker():
-        folder = store.path.parent / (store.path.stem + "-local-worker")
+        registry = store.workers_path or store.path
+        folder = registry.parent / (registry.stem + "-local-mock-worker")
         folder.mkdir(exist_ok=True)
         token = folder / "device.token"
         if not token.exists():
@@ -464,6 +466,8 @@ def desktop(store, args, coordinator, errors):
                           else f"Online · {active} active" if online else "Stale")
             if row["reconnect_pending"]:
                 state_text = "Reconnect queued"
+            elif row["enabled"] and row.get("campaign_blocked"):
+                state_text = "Needs campaign fix"
             cpu = health.get("cpu_pct")
             gpu = ", ".join(f"{g['name']} ({g['usage_pct']}%)" if g["usage_pct"] is not None else g["name"]
                             for g in health.get("gpus", []))
@@ -544,6 +548,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign", type=Path, default=ROOT / "campaigns/mock.json")
     parser.add_argument("--db", type=Path, default=ROOT / ".state/mock.sqlite")
+    parser.add_argument("--workers-db", type=Path, default=ROOT / ".state/workers.sqlite",
+                        help="Persistent worker registry shared by campaigns")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--cert")
@@ -552,11 +558,23 @@ def main():
     parser.add_argument("--gui-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     campaign = load_campaign(args.campaign)
-    store = Store(args.db, campaign)
+    registry = args.workers_db.resolve()
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(locked(registry.parent, registry.name + ".lock"))
+        except (BlockingIOError, PermissionError) as exc:
+            parser.error(f"The worker registry is already open or inaccessible: {exc}")
+        store = Store(args.db, campaign, workers_path=registry)
+        run_coordinator(store, args)
+
+
+def run_coordinator(store, args):
     coordinator = start_service(store, args)
     errors = queue.Queue()
     stop = threading.Event()
-    threading.Thread(target=maintenance, args=(store, errors, stop), daemon=True).start()
+    housekeeping = threading.Thread(target=maintenance, args=(store, errors, stop), daemon=True)
+    housekeeping.start()
     try:
         if args.headless:
             print(f"Listening on {coordinator.server_address}", flush=True)
@@ -572,6 +590,7 @@ def main():
         stop.set()
         coordinator.shutdown()
         coordinator.server_close()
+        housekeeping.join()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,10 @@ def manifest(store, attempt):
     row = store.outcome(attempt)
     if row["phase"] not in {"verify", "qualify"} or row["status"] != "passed":
         raise ValueError("Select a verified passing attempt")
-    return {"campaign": fingerprint(store.campaign), "attempt": attempt, "device": row["device"],
+    qualification = row["phase"] == "qualify"
+    return {"campaign": None if qualification else fingerprint(store.campaign),
+            "qualification_baseline": row["baseline"] if qualification else None,
+            "attempt": attempt, "device": row["device"],
             "trial": row["trial"], "phase": row["phase"], "parameters": row["params"], "objectives": row["metrics"],
             "result": row["result"], "artifact_sha256": row["artifact_sha"],
             "started": row["started"], "ended": row["ended"]}

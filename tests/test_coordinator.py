@@ -222,6 +222,86 @@ class CoordinatorTests(unittest.TestCase):
         self.store.queue_qualification(self.second)
         self.assertIsNotNone(self.offer(self.second, health=health))
 
+    def test_legacy_workers_and_evidence_move_to_a_shared_registry(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        spec = campaign["qualification"]
+        health = dict(HEALTH, adapters=["ppa"], memory_free_mb=16000, disk_free_mb=16000)
+        legacy = Store(self.root / "legacy.sqlite", campaign)
+        device, token = legacy.enroll("existing worker")
+        legacy.queue_qualification(device)
+        baseline = legacy.poll(device, health, [])["offer"]
+        lease = baseline["lease"]
+        artifact = b"baseline artifact"
+        legacy.upload(device, lease, "log", 0, b"qualification log")
+        legacy.upload(device, lease, "artifact", 0, artifact)
+        result = dict(status="passed", validated=True, metrics=spec["exact_metrics"] | spec["relative_metrics"],
+                      artifact_sha=hashlib.sha256(artifact).hexdigest(), **spec["result_fields"])
+        self.assertEqual(legacy.finish(device, lease, result)["status"], "passed")
+        legacy.setting("paused", False)
+        optimization = legacy.poll(device, health, [])["offer"]
+        legacy.finish(device, optimization["lease"], {"status": "failed", "reason": "candidate failed"})
+
+        with legacy.transaction() as db:
+            db.execute("ALTER TABLE qualifications DROP COLUMN baseline")
+            db.execute("DROP TABLE qualification_specs")
+        registry = self.root / "workers.sqlite"
+        migrated = Store(legacy.path, campaign, workers_path=registry)
+        self.assertTrue(migrated.authenticate(device, token))
+        self.assertEqual(migrated.outcome(optimization["lease"])["result"]["reason"], "candidate failed")
+        self.assertEqual(migrated.outcome(lease)["trial"], "Q-1")
+        with migrated.connect() as db:
+            self.assertEqual(db.execute("SELECT secret FROM main.devices").fetchone()[0], "")
+            self.assertEqual(db.execute("SELECT count(*) FROM main.qualifications").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM main.attempts").fetchone()[0], 1)
+        migrated.request_reconnect(device)
+
+        updated = dict(campaign, settings={"revision": "f" * 40})
+        following = Store(self.root / "following.sqlite", updated, workers_path=registry)
+        self.assertTrue(following.authenticate(device, token))
+        self.assertTrue(following.reconnect_requested(device))
+        self.assertEqual(following.snapshot()[1][0]["qualification"]["status"], "passed")
+        destination = export(following, lease, self.root)
+        self.assertEqual((destination / "artifact.tar.gz").read_bytes(), artifact)
+        self.assertEqual((destination / "output.log").read_bytes(), b"qualification log")
+        self.assertEqual(following.attempt_events(lease)[0]["message"], "passed")
+        newcomer, newcomer_token = following.enroll("new worker")
+        following.setting("paused", False)
+        self.assertIsNone(following.poll(newcomer, health, [])["offer"])
+        job = following.poll(device, health, [])["offer"]
+        self.assertEqual(job["settings"], updated["settings"])
+        self.assertEqual(job["params"], {"CLOCK_PERIOD": 20})
+        self.assertFalse(following.reconnect_requested(device))
+        self.assertEqual(migrated.outcome(optimization["lease"])["status"], "failed")
+        self.assertTrue(migrated.authenticate(newcomer, newcomer_token))
+        following.finish(device, job["lease"], {"status": "environment", "reason": "new RTL commit missing"})
+        self.assertTrue(following.authenticate(device, token))
+        self.assertIsNone(following.poll(device, health, [])["offer"])
+        self.assertEqual(migrated.snapshot()[1][0]["qualification"]["status"], "passed")
+        following.request_reconnect(device)
+        self.assertEqual(following.poll(device, health, [])["offer"]["id"], job["id"])
+
+    def test_running_qualification_keeps_its_baseline_when_switching_campaigns(self):
+        first = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        health = dict(HEALTH, adapters=["ppa"], memory_free_mb=16000, disk_free_mb=16000)
+        registry = self.root / "workers.sqlite"
+        a = Store(self.root / "a.sqlite", first, workers_path=registry)
+        device, token = a.enroll("existing worker")
+        a.queue_qualification(device)
+        offer = a.poll(device, health, [])["offer"]
+        lease = offer["lease"]
+        spec = first["qualification"]
+        changed = dict(first, qualification=dict(spec, exact_metrics={"cycles": 21000}))
+        b = Store(self.root / "b.sqlite", changed, workers_path=registry)
+        self.assertTrue(b.authenticate(device, token))
+        self.assertIsNone(b.poll(device, health, [lease])["offer"])
+        artifact = b"finished qualification"
+        b.upload(device, lease, "artifact", 0, artifact)
+        result = dict(status="passed", validated=True, metrics=spec["exact_metrics"] | spec["relative_metrics"],
+                      artifact_sha=hashlib.sha256(artifact).hexdigest(), **spec["result_fields"])
+        self.assertEqual(b.finish(device, lease, result)["status"], "passed")
+        self.assertEqual(a.snapshot()[1][0]["qualification"]["status"], "passed")
+        self.assertEqual(b.snapshot()[1][0]["qualification"]["status"], "untested")
+
 
 class IntegrationTests(unittest.TestCase):
     def test_reconnect_button_request_interrupts_backoff_for_only_the_selected_worker(self):
@@ -288,7 +368,7 @@ class IntegrationTests(unittest.TestCase):
                 "exact_metrics": {"cost": 1}, "relative_metrics": {"latency": 2},
                 "tolerance": .001,
             })
-            store = Store(root / "campaign.sqlite", config)
+            store = Store(root / "campaign.sqlite", config, workers_path=root / "workers.sqlite")
             device, key = store.enroll("mock worker")
             store.queue_qualification(device)
             with server(store, port=0) as http:
@@ -311,11 +391,11 @@ class IntegrationTests(unittest.TestCase):
                     until = time.monotonic() + 8
                     while time.monotonic() < until:
                         trials = store.snapshot()[0]
-                        if len(trials) == 2 and trials[1]["status"] == "passed":
+                        if len(trials) == 2 and all(trial["status"] == "passed" for trial in trials):
                             break
                         time.sleep(.1)
-                    self.assertEqual([(t["phase"], t["status"]) for t in trials],
-                                     [("qualify", "passed"), ("verify", "passed")])
+                    self.assertCountEqual([(t["phase"], t["status"]) for t in trials],
+                                          [("qualify", "passed"), ("verify", "passed")])
                 finally:
                     worker.stop.set()
                     runner.join(timeout=5)
@@ -378,7 +458,8 @@ class IntegrationTests(unittest.TestCase):
             config = load_campaign(ROOT / "campaigns/mock.json")
             config.update(screen=False, budget=8, settings={"delay": 0.38}, seconds=10, verify_seconds=10)
             config["seeds"].insert(0, {"x": 2, "y": 1})
-            store = Store(root / "campaign.sqlite", config, lease_seconds=4)
+            registry = root / "workers.sqlite"
+            store = Store(root / "campaign.sqlite", config, lease_seconds=4, workers_path=registry)
             store.setting("paused", False)
             daemon = server(store, port=0)
             port = daemon.server_port
@@ -408,7 +489,7 @@ class IntegrationTests(unittest.TestCase):
                 daemon.server_close()
                 thread.join()
                 time.sleep(.25)
-                reopened = Store(store.path, config, lease_seconds=4)
+                reopened = Store(store.path, config, lease_seconds=4, workers_path=registry)
                 daemon = server(reopened, port=port)
                 thread = serve(daemon)
                 until = time.monotonic() + 22
