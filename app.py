@@ -204,8 +204,12 @@ def desktop(store, args, coordinator, errors):
     device_tools.pack(fill="x", pady=(0, 8))
     history_view = table(history, [("Trial", 66), ("Phase", 80), ("Device", 145), ("Status", 104),
                                    ("Started", 145), ("Objectives", 300), ("Attempt", 120)])
-    device_view = table(devices, [("Device", 180), ("State", 110), ("CPU", 125), ("RAM", 145),
-                                  ("Free disk", 120), ("GPU", 230), ("Slots", 75)])
+    has_qualification = "qualification" in store.campaign
+    device_columns = [("Device", 170), ("State", 130)]
+    if has_qualification:
+        device_columns.append(("Qualification", 150))
+    device_columns.extend([("CPU", 120), ("RAM", 130), ("Free disk", 110), ("GPU", 200), ("Slots", 70)])
+    device_view = table(devices, device_columns)
     pareto_view = table(pareto, [("Trial", 70), ("Device", 160), ("Objectives", 380), ("Attempt", 160)])
     ttk.Label(outer, textvariable=status, wraplength=1100, padding=(0, 8),
               style="Muted.TLabel").pack(anchor="w")
@@ -339,6 +343,19 @@ def desktop(store, args, coordinator, errors):
             store.remove(device)
             set_status(f"Removed {label}. Its attempt history is available.")
 
+    def test_worker():
+        device = selected(device_view)
+        if not device:
+            set_status("Select a device to test.")
+            return
+        try:
+            trial = store.queue_qualification(device)
+        except ValueError as exc:
+            set_status(str(exc))
+            return
+        name = model["devices"][device]["name"]
+        set_status(f"Queued qualification {trial} for {name}. It can run while dispatch is paused.")
+
     def start_mock_worker():
         folder = store.path.parent / (store.path.stem + "-local-worker")
         folder.mkdir(exist_ok=True)
@@ -380,6 +397,9 @@ def desktop(store, args, coordinator, errors):
     ttk.Button(tools, text="Export history CSV", command=export_csv).pack(side="left", padx=6)
     ttk.Button(tools, text="Export selected", command=lambda: export_result(selected(history_view))).pack(side="left")
     ttk.Button(device_tools, text="Add device", command=device_dialog).pack(side="left")
+    if has_qualification:
+        ttk.Button(device_tools, text="Test worker", command=test_worker, style="Primary.TButton").pack(
+            side="left", padx=(6, 0))
     ttk.Button(device_tools, text="View device", command=show_device).pack(side="left", padx=6)
     ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
     local_process = [None]
@@ -406,7 +426,7 @@ def desktop(store, args, coordinator, errors):
         model.update(trials={r["id"]: r for r in trials}, devices={r["id"]: r for r in machines},
                      attempts={r["id"]: r for r in attempts}, best=best)
         now = time.time()
-        counts = Counter(row["status"] for row in trials)
+        counts = Counter(row["status"] for row in trials if row["phase"] != "qualify")
         queued = counts["queued"]
         running = counts["running"]
         budget = store.campaign["budget"]
@@ -414,7 +434,11 @@ def desktop(store, args, coordinator, errors):
         note = ""
         if deadline:
             note = " • Deadline " + time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(deadline))
-        progress.set(f"{len(trials)}/{budget} trials allocated • {running} running • {queued} queued"
+        if has_qualification:
+            qualified = sum(row["enabled"] and row["qualification"]["status"] == "passed"
+                            for row in machines)
+            note += f" • {qualified} verified workers"
+        progress.set(f"{counts.total()}/{budget} trials allocated • {running} running • {queued} queued"
                      f" • {counts['passed']} passed • {counts['failed']} failed{note}")
 
         def display_health(row):
@@ -427,7 +451,15 @@ def desktop(store, args, coordinator, errors):
             cpu = health.get("cpu_pct")
             gpu = ", ".join(f"{g['name']} ({g['usage_pct']}%)" if g["usage_pct"] is not None else g["name"]
                             for g in health.get("gpus", []))
-            return (row["name"], state_text, f"{cpu:.0f}% / {health['cpus']} cores" if cpu is not None else "—",
+            identification = (row["name"], state_text)
+            if has_qualification:
+                check = row["qualification"]["status"]
+                label = {"untested": "Untested", "queued": "Test queued", "running": "Testing",
+                         "passed": "Verified", "failed": "Test failed", "retest": "Retest required"}[check]
+                if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"]["threads"]:
+                    label = "Needs test threads"
+                identification += (label,)
+            return (*identification, f"{cpu:.0f}% / {health['cpus']} cores" if cpu is not None else "—",
                     f"{health['memory_free_mb'] / 1024:.1f} GiB free" if health else "—",
                     f"{health['disk_free_mb'] / 1024:.1f} GiB" if health else "—", gpu or "Unavailable",
                     row["slots"])
@@ -439,7 +471,8 @@ def desktop(store, args, coordinator, errors):
             device = model["devices"][row["device"]]["name"]
             metrics = ", ".join(f"{key} {value:.5g}" for key, value in trial["metrics"].items()
                                 if key in store.campaign["objectives"]) if row["status"] == "passed" else ""
-            return (row["trial"], trial["phase"], device, row["status"],
+            phase = "Worker test" if trial["phase"] == "qualify" else trial["phase"]
+            return (row["trial"], phase, device, row["status"],
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["started"])),
                     metrics, row["id"][:12])
 
@@ -474,6 +507,10 @@ def desktop(store, args, coordinator, errors):
         assert style.lookup("Treeview", "background") == field
         assert style.lookup("Treeview", "foreground", ["selected"]) == "#ffffff"
         assert style.lookup("TEntry", "fieldbackground") == field
+        if has_qualification:
+            assert "Qualification" in device_view["columns"]
+            assert any(isinstance(child, ttk.Button) and child.cget("text") == "Test worker"
+                       for child in device_tools.winfo_children())
         for box in [child for parent in (dialog, log_dialog) for child in descendants(parent)
                     if isinstance(child, tk.Text)]:
             assert box.cget("background") == field and box.cget("foreground") == ink

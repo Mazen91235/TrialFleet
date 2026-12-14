@@ -33,25 +33,26 @@ If Icarus resolves to a different installation, set `IVERILOG` and `VVP` to the 
 Start the PPA desktop on the coordinator in paused mode using a dedicated database.
 
 ```powershell
-python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev.sqlite
+python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev-qualified.sqlite
 ```
 
 The sample budgets 20 logical trials across clock period, synthesis strategy, placement density and macro-safe die presets. It allows up to four hours per verified trial, including unit and RTL system tests, course signoff checks, and gate-level public, regression and reference tests. It ranks verified configurations by the mean of their baseline-relative time, area and energy, and shows the Pareto trade-offs. Course grading also depends on the comparison cohort and the grader’s hidden tests.
 
 Optionally set an ISO 8601 `deadline` with an explicit offset in a copy of the manifest before the first launch. The coordinator stops offering trials when their configured runtime allowance no longer fits. A changed space, baseline weights or source revision needs a fresh database. An RTL variant can use a separate campaign pinned to its reviewed commit. The evaluator modifies the configuration in an isolated source snapshot. Relative geometry presets resolve to explicit die coordinates while preserving baseline SRAM placements and halos. Changing die dimensions can change routing, timing and power. The scored area counts standard-cell and macro instances.
 
-## Run the four-point clock probe
+## Qualify workers and run the clock probe
 
-Use a fresh database for the campaign. Its four verified trials vary only `CLOCK_PERIOD` at 25, 20, 18 and 17 ns. It starts paused.
+Open the gated clock probe with a fresh database. Its three optimization trials vary only `CLOCK_PERIOD` at 20, 18 and 17 ns. The 25 ns baseline is a separate per-worker test. The standard PPA campaign above uses the same worker qualification.
 
 ```powershell
-python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe.sqlite
+python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite
 ```
 
-1. Have each worker pass PPA preflight. Enroll teammates using **Devices → Add device**. Start just one worker in the probe, with one slot and four threads, for the baseline check. Other workers can be enrolled while their processes remain stopped.
-2. Select **Start dispatch**. Confirm the first attempt is the 25 ns case in **Trials and attempts**, then select **Pause dispatch** while it runs. It can finish and upload evidence during the pause. The next clock would otherwise be dispatched as soon as an eligible worker was available.
-3. Require a verified pass, clean course signoff, full GLS and a successful **Export best**. Compare the exported `manifest.json` and the `base_p25` row in the accelerator repository's `results.csv` at the pinned revision. The published reference has exactly 20,693 cycles, a 17.387 ns effective period, 0.3598 ms time, 0.962504 mm² instance area, and 7.016 µJ energy. Use a 0.1% relative comparison band for these four rounded physical metrics. Report any differences and keep dispatch paused if the run fails or falls outside that band. Compare numerical results and signoff. An archive hash verifies transfer integrity.
-4. Once the baseline is confirmed, bring the other workers online and resume dispatch. The 25 ns configuration is one logical trial for the campaign; additional attempts only occur if it needs a retry. A separate repeat is useful when a worker's environment differs or if cross-machine reproducibility needs investigation.
+1. Have each worker pass PPA preflight. Enroll and connect them with one slot and four threads. Select each device in **Devices** and click **Test worker**. Each test runs on the selected device, and the tests can run in parallel while optimization dispatch is paused.
+2. The coordinator automatically requires a full verified run and an intact artifact, checks the pinned revision and toolchain, and compares the published `base_p25` metrics. It requires exactly 20,693 cycles, with effective period, time, instance area and energy within 0.1% of 17.387 ns, 0.3598 ms, 0.962504 mm² and 7.016 µJ. Inspect failing comparisons, logs and failed attempts under **Trials and attempts → View attempt and logs**. Fix the problem and click **Test worker** again.
+3. Select **Start dispatch** when ready. Only workers marked **Verified** can receive optimization jobs. Qualification results stay in the same database across restarts and can be exported from attempt history. They are separate from the optimization budget and winner. A change to the reported worker environment or thread limit marks it **Retest required**. Use **Test worker** after changes the coordinator cannot detect, such as replacing a tool at the same path. A new test blocks new optimization jobs for that worker until it passes.
+
+For later RTL variants, keep the baseline file reference and pin the candidate commit in the campaign's own `settings.revision`. The worker must have both commits. The shipped baseline specification remains the same across these campaigns. Each fresh campaign database enrolls and qualifies its own workers.
 
 ## Add a device
 
@@ -64,7 +65,7 @@ python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-pr
 python3 worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
 ```
 
-Check that the device goes **Online** and reports resources above the campaign floors. Start dispatch once your workers have checked in. Removing a device revokes its active leases and permits their trials to be assigned again. Enroll it again to issue a new credential.
+Check that the device goes **Online** and reports resources above the campaign floors. For PPA, qualify the worker as described above. Removing a device revokes its active leases and permits its optimization trials to be assigned again. Enroll it again to issue a new credential.
 
 ### Loopback and SSH
 
@@ -91,7 +92,7 @@ gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
 For direct LAN or private-network access, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
 
 ```powershell
-python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
+python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
 ```
 
 Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-ca.pem` for a private signing CA. Both ends require TLS for direct remote connections. A disabled worker can still upload late logs from attempts it owned. Late outcomes cannot affect rankings.
@@ -102,7 +103,7 @@ Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-c
 - **Devices** refreshes regularly. Open a worker to see its latest resource sample, processes, history and best verified attempt. Linux provides process-tree CPU, RSS and observed I/O through procfs or `psutil`. On Windows, install optional `psutil` for process counters. NVIDIA inventory and utilization describe the entire GPU. Per-process VRAM is shown when `nvidia-smi` exposes an allocation for a PID in the trial. Process-tree CPU uses 100% per logical core. Observed I/O may drop when child processes exit.
 - **Pause dispatch** lets in-flight evaluations finish. Workers reconnect at 30, 60, 120, 240, 480, 960 and then 1920 seconds. OOM failures lower slot limits and retry with fewer threads. Three successes permit a one-slot increase up to the worker's configured cap. The thresholds gate scheduling. Host or cgroup policy controls hard resource enforcement.
 - Reopen the app with the same manifest and database after reboot. Restart each worker with the same credential and spool. SQLite preserves campaign decisions, received logs, verified artifacts, rankings and journal state. A live worker can renew its lease if it reconnects before expiry. Work interrupted after expiry goes back to the pool and starts its flow from the beginning. To keep the coordinator reachable with the desktop closed, enable dispatch and reopen the same command with `--headless`. Use one coordinator process for each database and port. Arrange OS startup separately if needed.
-- **Commit verified improvements to local Git journal** records accepted improvements in `.state/ppa-dev-best-records` for the sample database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
+- **Commit verified improvements to local Git journal** records accepted improvements in a separate Git repository beside the database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
 - **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
 
 ## Adapt the project

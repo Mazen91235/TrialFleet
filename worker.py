@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ import urllib.error
 from pathlib import Path
 
 from protocol import Client
+from search import fingerprint
 from telemetry import Sampler
 
 ROOT = Path(__file__).resolve().parent
@@ -101,6 +103,12 @@ class Worker:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.commands = commands
+        self.ppa_environment = None
+        if "ppa" in commands:
+            inputs = {key: os.environ.get(key) for key in ("AGENT_PPA_REPO", "AGENT_PDK_ROOT", "PDK_ROOT",
+                                                          "LIBRELANE_SHELL", "IVERILOG", "VVP")}
+            tools = {name: shutil.which(name) for name in ("librelane", "nix-shell", "iverilog", "vvp")}
+            self.ppa_environment = fingerprint([sys.version, commands["ppa"], inputs, tools])
         self.limit = limit
         self.threads = threads
         self.interval = interval
@@ -231,6 +239,8 @@ class Worker:
                             pids = {lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()}
                             health = self.sampler.sample(self.root, pids, list(self.commands),
                                                          self.limit, self.threads)
+                            if self.ppa_environment:
+                                health["ppa_environment"] = self.ppa_environment
                             # A finished attempt also needs its lease renewed while its archive uploads.
                             pending = [file.parent.name for file in self.root.glob("*/result.json")
                                        if not (file.parent / "ack.json").exists()]

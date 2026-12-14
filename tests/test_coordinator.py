@@ -151,8 +151,113 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ppa_settings({"VERILOG_FILES": "other.v"})
 
+    def test_clock_probe_workers_qualify_individually_before_dispatch(self):
+        self.campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        self.store = Store(self.root / "probe.sqlite", self.campaign, lambda: self.now, lease_seconds=20)
+        self.first, self.key = self.store.enroll("first")
+        self.second, _ = self.store.enroll("second")
+        health = dict(HEALTH, adapters=["ppa"], memory_free_mb=16000, disk_free_mb=16000)
+        self.store.setting("paused", False)
+        self.assertIsNone(self.offer(health=health))
+        self.store.setting("paused", True)
+        self.store.queue_qualification(self.first)
+        with self.assertRaisesRegex(ValueError, "already"):
+            self.store.queue_qualification(self.first)
+        self.store.queue_qualification(self.second)
+        self.assertIsNone(self.offer(health=dict(health, threads=3)))
+        one = self.offer(health=health)
+        two = self.offer(self.second, health=health)
+        for offer in (one, two):
+            self.assertTrue(offer["qualification"])
+            self.assertEqual((offer["params"], offer["threads"], offer["phase"]),
+                             ({"CLOCK_PERIOD": 25}, 4, "verify"))
+        self.assertNotEqual(one["id"], two["id"])
+        spec = self.campaign["qualification"]
+        correct = spec["exact_metrics"] | spec["relative_metrics"]
+        first = dict(self.result(one), metrics=correct, **spec["result_fields"])
+        period = correct["period_ns"]
+        self.assertTrue(self.store.check_qualification(
+            dict(first, metrics=dict(correct, period_ns=period * 1.0009)))["matched"])
+        self.assertFalse(self.store.check_qualification(
+            dict(first, metrics=dict(correct, period_ns=period * 1.0011)))["matched"])
+        second = dict(self.result(two, self.second), metrics=dict(correct, cycles=20694),
+                      **spec["result_fields"])
+        self.assertFalse(self.store.finish(self.second, one["lease"], first)["accepted"])
+        self.assertEqual(self.store.finish(self.first, one["lease"], first)["status"], "passed")
+        self.assertEqual(self.store.finish(self.second, two["lease"], second)["status"], "failed")
+        comparison = self.store.outcome(two["lease"])["result"]["comparison"]
+        self.assertFalse(comparison["metrics"]["cycles"]["matched"])
+        self.assertEqual(self.store.event_rows(), [])
+        self.assertIsNone(self.offer(health=health))
+        self.assertTrue((export(self.store, one["lease"], self.root) / "artifact.tar.gz").exists())
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
+        self.store.setting("paused", False)
+        self.assertIsNone(self.offer(self.second, health=health))
+        for clock in (20, 18, 17):
+            job = self.offer(health=health)
+            self.assertEqual(job["params"], {"CLOCK_PERIOD": clock})
+            self.store.finish(self.first, job["lease"], {"status": "failed"})
+        self.assertIsNone(self.offer(health=health))
+        self.assertIsNone(self.offer(health=dict(health, ppa_environment="changed")))
+        first_device = next(row for row in self.store.snapshot()[1] if row["id"] == self.first)
+        self.assertEqual(first_device["qualification"]["status"], "retest")
+        self.store.queue_qualification(self.first)
+        retest = self.offer(health=health)
+        self.now += 21
+        self.assertIsNone(self.offer(health=health))
+        self.assertFalse(self.store.finish(self.first, retest["lease"], first)["accepted"])
+        self.store.queue_qualification(self.second)
+        retry = self.offer(self.second, health=health)
+        self.store.finish(self.second, retry["lease"], {"status": "environment", "reason": "tool missing"})
+        self.assertIsNone(self.offer(self.second, health=health))
+        self.store.queue_qualification(self.second)
+        self.assertIsNotNone(self.offer(self.second, health=health))
+
 
 class IntegrationTests(unittest.TestCase):
+    def test_mock_worker_runs_qualification_over_http_while_dispatch_paused(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            config = load_campaign(ROOT / "campaigns/mock.json")
+            config.update(screen=False, budget=1, qualification={
+                "params": {"x": 2, "y": 1}, "settings": {}, "threads": 1,
+                "exact_metrics": {"cost": 1}, "relative_metrics": {"latency": 2},
+                "tolerance": .001,
+            })
+            store = Store(root / "campaign.sqlite", config)
+            device, key = store.enroll("mock worker")
+            store.queue_qualification(device)
+            with server(store, port=0) as http:
+                thread = threading.Thread(target=http.serve_forever, daemon=True)
+                thread.start()
+                worker = Worker(Client(f"http://127.0.0.1:{http.server_port}", f"{device}.{key}"),
+                                root / "worker", {"mock": [sys.executable, str(ROOT / "evaluate.py"), "mock"]},
+                                interval=.15, backoff=(.2,))
+                runner = threading.Thread(target=worker.run, daemon=True)
+                runner.start()
+                try:
+                    until = time.monotonic() + 8
+                    while time.monotonic() < until:
+                        trials = store.snapshot()[0]
+                        if trials[0]["status"] == "passed":
+                            break
+                        time.sleep(.1)
+                    self.assertEqual([(t["phase"], t["status"]) for t in trials], [("qualify", "passed")])
+                    store.setting("paused", False)
+                    until = time.monotonic() + 8
+                    while time.monotonic() < until:
+                        trials = store.snapshot()[0]
+                        if len(trials) == 2 and trials[1]["status"] == "passed":
+                            break
+                        time.sleep(.1)
+                    self.assertEqual([(t["phase"], t["status"]) for t in trials],
+                                     [("qualify", "passed"), ("verify", "passed")])
+                finally:
+                    worker.stop.set()
+                    runner.join(timeout=5)
+                    http.shutdown()
+                    thread.join(timeout=3)
+
     def test_worker_restart_reaps_process_and_preserves_attempt(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             root = Path(temp)
