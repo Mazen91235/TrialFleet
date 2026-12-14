@@ -13,11 +13,12 @@ import urllib.error
 from pathlib import Path
 
 from protocol import Client
+from runtime_config import DEFAULT_TIMING, validate_timing
 from telemetry import Sampler
 from desktop_runtime import FROZEN
 
 ROOT = Path(__file__).resolve().parent
-BACKOFF = (30, 60, 120, 240, 480, 960, 1920)
+BACKOFF = tuple(DEFAULT_TIMING["backoff_seconds"])
 
 
 def write(path, data):
@@ -80,7 +81,17 @@ def execute(folder, command):
         time.sleep(0.05)
     else:
         return 125
-    return subprocess.call([*command, str(folder / "request.json")], cwd=folder)
+    env = None
+    if FROZEN and Path(command[0]).resolve() != Path(sys.executable).resolve():
+        env = dict(os.environ)
+        if os.name == "nt":
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        elif sys.platform.startswith("linux"):
+            original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            env.pop("LD_LIBRARY_PATH", None)
+            if original:
+                env["LD_LIBRARY_PATH"] = original
+    return subprocess.call([*command, str(folder / "request.json")], cwd=folder, env=env)
 
 
 @contextlib.contextmanager
@@ -114,6 +125,17 @@ class Worker:
         self.status_file = status_file
         self.stop_file = stop_file
         self.health = {}
+        self.timing = None
+        self.timing_path = self.root / "connection-policy.json"
+
+    def apply_timing(self, settings, persist=True):
+        timing = validate_timing(settings)
+        if timing != self.timing:
+            self.timing = timing
+            self.interval = timing["poll_seconds"]
+            self.backoff = timing["backoff_seconds"]
+            if persist:
+                write(self.timing_path, timing)
 
     def publish_status(self, state, message="", retry_at=None):
         if self.status_file:
@@ -234,6 +256,9 @@ class Worker:
         check_reconnect_at = 0
         with locked(self.root):
             self.recover()
+            if self.timing_path.exists():
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    self.apply_timing(read(self.timing_path), persist=False)
             self.publish_status("Connecting")
             try:
                 while not self.stop.is_set() and not (self.stop_file and self.stop_file.exists()):
@@ -260,6 +285,8 @@ class Worker:
                             pending = [file.parent.name for file in self.root.glob("*/result.json")
                                        if not (file.parent / "ack.json").exists()]
                             reply = self.client.call("poll", health=health, leases=list(set(pids) | set(pending)))
+                            if reply.get("timing"):
+                                self.apply_timing(reply["timing"])
                             for lease in reply["cancel"]:
                                 if lease in self.jobs:
                                     self.interrupt(lease, "interrupted", "Coordinator cancelled the lease")

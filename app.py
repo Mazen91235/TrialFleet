@@ -18,6 +18,7 @@ from pathlib import Path
 from protocol import server
 from desktop_runtime import hidden_window, worker_command
 from records import export, journal
+from runtime_config import validate_timing
 from search import frontier, load_campaign, vector
 from store import Store
 from worker import locked
@@ -60,6 +61,7 @@ def desktop(store, args, coordinator, errors):
     from tkinter import filedialog, messagebox, ttk
 
     from desktop_theme import dark_theme
+    from desktop_updates import check_updates, data_outside_installation, watch_updates
 
     window = tk.Tk()
     window.title("PPA Coordinator")
@@ -126,6 +128,18 @@ def desktop(store, args, coordinator, errors):
 
     ttk.Button(options, text="Export best",
                command=lambda: export_result((model["best"] or {}).get("attempt"))).pack(side="right")
+
+    def can_update():
+        trials, _, attempts, _ = store.snapshot()
+        return (store.setting("paused") and
+                not any(row["status"] == "running" for row in attempts) and
+                not any(row["phase"] == "qualify" and row["status"] == "queued" for row in trials) and
+                not (local_process[0] and local_process[0].poll() is None) and
+                data_outside_installation(store.path, store.workers_path, args.policy, args.qualification))
+
+    update = ttk.Button(options, text="Check for updates", command=lambda: check_updates(window, "coordinator", can_update))
+    update.pack(side="right", padx=8)
+    watch_updates(window, "coordinator", update)
     notebooks = ttk.Notebook(outer)
     notebooks.pack(fill="both", expand=True)
 
@@ -409,7 +423,7 @@ def desktop(store, args, coordinator, errors):
 
         def display_health(row):
             health = row["health"]
-            online = row["seen"] and now - row["seen"] < 15
+            online = row["seen"] and now - row["seen"] < store.offline_seconds
             active = sum(attempt["device"] == row["id"] and attempt["status"] == "running"
                          for attempt in attempts)
             state_text = ("Removed" if not row["enabled"] else "Awaiting worker" if not row["seen"]
@@ -426,7 +440,7 @@ def desktop(store, args, coordinator, errors):
                 check = row["qualification"]["status"]
                 label = {"untested": "Untested", "queued": "Test queued", "running": "Testing",
                          "passed": "Verified", "failed": "Test failed"}[check]
-                if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"]["threads"]:
+                if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"].get("threads", 1):
                     label = "Needs test threads"
                 identification += (label,)
             return (*identification, f"{cpu:.0f}% / {health['cpus']} cores" if cpu is not None else "—",
@@ -505,10 +519,13 @@ def main(argv=None):
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--policy", type=Path, help="Trusted local Python proposal function")
+    parser.add_argument("--qualification", type=Path, help="Worker qualification JSON override")
+    parser.add_argument("--runtime-settings", type=Path, help="Coordinator connection settings JSON")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--gui-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    campaign = load_campaign(args.campaign)
+    campaign = load_campaign(args.campaign, args.qualification)
+    timing = validate_timing(json.loads(args.runtime_settings.read_text(encoding="utf-8"))) if args.runtime_settings else None
     policy = None
     if args.policy:
         campaign["policy_sha256"] = hashlib.sha256(args.policy.read_bytes()).hexdigest()
@@ -522,7 +539,7 @@ def main(argv=None):
             stack.enter_context(locked(registry.parent, registry.name + ".lock"))
         except (BlockingIOError, PermissionError) as exc:
             parser.error(f"The worker registry is already open or inaccessible: {exc}")
-        store = Store(args.db, campaign, workers_path=registry, policy=policy)
+        store = Store(args.db, campaign, workers_path=registry, policy=policy, timing=timing)
         run_coordinator(store, args)
 
 

@@ -1,0 +1,153 @@
+import base64
+import hashlib
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import zipfile
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from desktop_updates import Update, open_url, release_candidate
+from release_keys import generate_key_pair, sign_release
+from runtime_config import validate_timing
+from search import load_campaign
+from store import Store
+from update_install import stage_package, swap_installation
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.key = self.root / "private.pem"
+        self.public = self.root / "public.pem"
+        generate_key_pair(self.key, self.public)
+        self.installation = self.root / "ppa-worker"
+        self.installation.mkdir()
+        (self.installation / "old.txt").write_text("old app")
+        self.site = self.root / "site"
+        self.site.mkdir()
+        self.user_state = self.root / "workers.sqlite"
+        self.user_state.write_bytes(b"persistent worker credentials")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                         partial(SimpleHTTPRequestHandler, directory=str(self.site)))
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.origin = f"http://127.0.0.1:{self.server.server_port}"
+
+    def publish(self, version, bad_path=False):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("ppa-worker/ppa-worker.exe", b"new application")
+            archive.writestr("ppa-worker/ppa-worker", b"new application")
+            archive.writestr("ppa-worker/_internal/VERSION", version)
+            if bad_path:
+                archive.writestr("ppa-worker/../../workers.sqlite", b"danger")
+        payload = buffer.getvalue()
+        (self.site / "package.zip").write_bytes(payload)
+        record = {"version": version, "downloads": [{"app": "worker", "platform": "windows-x64",
+                  "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest(), "url": "package.zip"}]}
+        manifest = json.dumps(record).encode()
+        (self.site / "releases.json").write_bytes(manifest)
+        (self.site / "releases.json.sig").write_bytes(base64.b64encode(sign_release(self.key, manifest)))
+        return self.origin + "/releases.json"
+
+    def test_signed_update_swaps_app_and_leaves_worker_state(self):
+        url = self.publish("0.3.0")
+        release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+
+        def started(executable, ready):
+            self.assertEqual(executable.read_bytes(), b"new application")
+            ready.touch()
+
+        swap_installation(stage, "worker", launch=started)
+        self.assertEqual((stage / "previous" / "old.txt").read_text(), "old app")
+        self.assertTrue((stage / "result.json").is_file())
+        self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+
+    def test_tampering_and_path_traversal_cannot_replace_app(self):
+        url = self.publish("0.3.0")
+        file = self.site / "releases.json"
+        file.write_bytes(file.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "signing key"):
+            release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
+        url = self.publish("0.3.0")
+        release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
+        with (self.site / "package.zip").open("ab") as file:
+            file.write(b"corruption")
+        with self.assertRaisesRegex(ValueError, "signed size"):
+            stage_package(release, "worker", self.installation, open_url, windows=True)
+        url = self.publish("0.3.0", bad_path=True)
+        release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
+        with self.assertRaisesRegex(ValueError, "archive path"):
+            stage_package(release, "worker", self.installation, open_url, windows=True)
+        self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+        self.assertTrue((self.installation / "old.txt").is_file())
+
+    def test_failed_launch_restores_previous_app(self):
+        url = self.publish("0.3.0")
+        release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+        exe = "ppa-worker.exe" if os.name == "nt" else "ppa-worker"
+        (self.installation / exe).write_bytes(b"old executable")
+
+        class Failed:
+            def poll(self):
+                return 1
+
+        def launch(executable, ready=None):
+            if ready:
+                return Failed()
+            self.assertEqual(executable.read_bytes(), b"old executable")
+
+        with self.assertRaisesRegex(RuntimeError, "did not start"):
+            swap_installation(stage, "worker", launch=launch)
+        self.assertEqual((self.installation / "old.txt").read_text(), "old app")
+
+
+class GenericSetupTests(unittest.TestCase):
+    def test_test_file_override_and_settings(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            root = Path(directory)
+            source = ROOT / "site/examples"
+            manifest = json.loads((source / "campaign.json").read_text())
+            manifest["qualification"] = "missing-file.json"
+            campaign_path = root / "campaign.json"
+            campaign_path.write_text(json.dumps(manifest))
+            campaign = load_campaign(campaign_path, source / "worker-test.json")
+            timing = validate_timing({"lease_seconds": 45, "poll_seconds": 2, "offline_seconds": 8,
+                                      "backoff_seconds": [4, 8, 16]})
+            store = Store(root / "test.sqlite", campaign, workers_path=root / "workers.sqlite", timing=timing)
+            worker, _ = store.enroll("generic")
+            store.queue_qualification(worker)
+            health = dict(adapters=["example"], memory_free_mb=512, disk_free_mb=512)
+            reply = store.poll(worker, health, [])
+            self.assertEqual(reply["lease_seconds"], 45)
+            self.assertEqual(reply["timing"], timing)
+            offer = reply["offer"]
+            self.assertEqual(offer["timeout"], 10)
+            self.assertTrue(offer["qualification"])
+            result = dict(status="passed", validated=True, fixture="square-v1", metrics={"squared": 25, "error": 2})
+            self.assertEqual(store.finish(worker, offer["lease"], result)["status"], "passed")
+            store.queue_qualification(worker)
+            offer = store.poll(worker, health, [])["offer"]
+            result["metrics"]["error"] = 4
+            self.assertEqual(store.finish(worker, offer["lease"], result)["status"], "failed")
+            self.assertIn("error", store.outcome(offer["lease"])["result"]["reason"])
+            with self.assertRaises(ValueError):
+                validate_timing({"lease_seconds": 21, "poll_seconds": 20})
+
+
+if __name__ == "__main__":
+    unittest.main()

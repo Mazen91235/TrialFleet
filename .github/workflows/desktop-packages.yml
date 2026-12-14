@@ -35,7 +35,7 @@ jobs:
         env:
           RELEASE_FEED: ${{ inputs.release_feed }}
         shell: bash
-        run: python build_desktop.py native --feed "$RELEASE_FEED"
+        run: python build_desktop.py native --feed "$RELEASE_FEED" --public-key release-public.pem
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

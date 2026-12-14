@@ -22,6 +22,9 @@ def main():
             if original:
                 os.environ["LD_LIBRARY_PATH"] = original
         evaluate.main(args)
+    elif mode == "update":
+        from update_install import run_update
+        run_update(*args)
     else:
         raise SystemExit(f"Unknown engine command: {mode}")
 

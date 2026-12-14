@@ -13,7 +13,7 @@
   <header class="site-header">
     <nav class="shell" aria-label="Main navigation">
       <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">◫</span>PPA Coordinator</a>
-      <a href="downloads.html" aria-current="page">All downloads</a>
+      <div class="nav-links"><a href="skills.html">Team setup</a><a href="downloads.html" aria-current="page">All downloads</a></div>
     </nav>
   </header>
   <main class="shell download-page">
@@ -23,7 +23,7 @@
     <section id="updates" class="install">
       <h2>Install and update</h2>
       <p>Extract the whole archive and open the Coordinator or Worker executable inside. When updating, close the old app before opening the new one. The apps store campaign and worker data outside the extracted folder.</p>
-      <p>Set the <a href="releases.json">release feed</a> in either app to receive update notifications when you select <strong>Check for updates</strong>.</p>
+      <p>Set the <a href="releases.json">release feed</a> in either app and select <strong>Check for updates</strong>. With the trusted release key, the apps verify the signature and package checksum, then install and restart after you confirm.</p>
       <p>Real PPA work uses the pinned Linux toolchain. On Windows, the Worker app can run the evaluator in WSL2. Use the built-in mock evaluator to try both apps without the course tools.</p>
     </section>
   </main>

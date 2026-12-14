@@ -4,3 +4,4 @@
 # Git and the pinned LibreLane, Ciel sky130A PDK, and Icarus/VVP are system tools.
 # See README.md and initial_prompt.txt for the PPA worker setup.
 psutil>=6.0,<8
+cryptography>=44,<50

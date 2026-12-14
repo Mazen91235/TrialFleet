@@ -1,19 +1,22 @@
 """Build native desktop archives and assemble the release download site."""
 import argparse
+import base64
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 from desktop_updates import VERSION, platform_id, validate_url
+from release_keys import generate_key_pair, sign_release
 
 ROOT = Path(__file__).resolve().parent
 BUILDS = ROOT / ".build"
 DIST = ROOT / "dist"
-SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py")
+SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py", "runtime_config.py")
 
 
 def freeze(name, script, destination, *, windowed=False):
@@ -26,7 +29,7 @@ def freeze(name, script, destination, *, windowed=False):
     subprocess.run([*command, str(ROOT / script)], cwd=ROOT, check=True)
 
 
-def native(feed):
+def native(feed, public_key=None):
     target = platform_id()
     if not target.startswith(("linux-", "windows-")):
         raise ValueError(f"Unsupported build target: {target}")
@@ -42,6 +45,8 @@ def native(feed):
         shutil.copytree(working / "worker-engine", bundle / "engine" / "worker-engine")
         if feed:
             (bundle / "_internal" / "update-feed.txt").write_text(feed + "\n", encoding="utf-8")
+        if public_key:
+            shutil.copy2(public_key, bundle / "_internal" / "release-public.pem")
         if product == "worker" and os.name == "nt":
             source = bundle / "_internal" / "worker-source"
             source.mkdir()
@@ -58,12 +63,14 @@ def native(feed):
                                               + "\n", encoding="utf-8")
 
 
-def website(inputs, target):
+def website(inputs, target, asset_urls=None, signing_key=None):
     target.mkdir(parents=True, exist_ok=True)
     assets = target / "downloads"
     assets.mkdir(exist_ok=True)
     downloads = []
     seen = set()
+    asset_urls = json.loads(asset_urls.read_text(encoding="utf-8")) if asset_urls else {}
+    used_urls = set()
     for entry in inputs:
         manifest = json.loads(entry.read_text(encoding="utf-8"))
         if manifest["version"] != VERSION:
@@ -79,13 +86,29 @@ def website(inputs, target):
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
             if digest != row["sha256"] or path.stat().st_size != row["size"]:
                 raise ValueError(f"Package size or checksum mismatch: {path}")
-            shutil.copy2(path, assets / name)
-            downloads.append(dict(row, url=f"downloads/{name}"))
+            if name in asset_urls:
+                url = validate_url(asset_urls[name])
+                address = urllib.parse.urlsplit(url)
+                if address.hostname == "drive.google.com" and address.path.startswith(("/file/", "/drive/")):
+                    raise ValueError(f"Use a direct Drive download link for {name}, not the preview page")
+                used_urls.add(name)
+            else:
+                shutil.copy2(path, assets / name)
+                url = f"downloads/{name}"
+            downloads.append(dict(row, url=url))
+    if asset_urls.keys() - used_urls:
+        raise ValueError(f"Unmatched asset URLs: {', '.join(sorted(asset_urls.keys() - used_urls))}")
     if not downloads:
         raise ValueError("Build the desktop packages before assembling the site")
     shutil.copytree(ROOT / "site", target, dirs_exist_ok=True)
     release = {"version": VERSION, "downloads": sorted(downloads, key=lambda row: (row["platform"], row["app"]))}
-    (target / "releases.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    data = (json.dumps(release, indent=2) + "\n").encode()
+    (target / "releases.json").write_bytes(data)
+    signature = target / "releases.json.sig"
+    if signing_key:
+        signature.write_bytes(base64.b64encode(sign_release(signing_key, data)) + b"\n")
+    elif signature.exists():
+        signature.unlink()
     (target / "release-data.js").write_text("window.PPA_RELEASE = " + json.dumps(release) + ";\n", encoding="utf-8")
     print(f"Download site: {target / 'index.html'}")
 
@@ -95,14 +118,22 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     build = modes.add_parser("native")
     build.add_argument("--feed", help="HTTPS URL of the published releases.json")
+    build.add_argument("--public-key", type=Path, help="Ed25519 public release verification key")
     site = modes.add_parser("site")
     site.add_argument("--input", type=Path, action="append", help="Path to a native packages.json, repeat as needed")
     site.add_argument("--output", type=Path, default=DIST / "site")
+    site.add_argument("--asset-urls", type=Path, help="Map package filenames to direct HTTPS download URLs")
+    site.add_argument("--signing-key", type=Path, help="Private Ed25519 release signing key")
+    keys = modes.add_parser("keys")
+    keys.add_argument("--private-key", type=Path, required=True)
+    keys.add_argument("--public-key", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "native":
-        native(validate_url(args.feed) if args.feed else "")
+        native(validate_url(args.feed) if args.feed else "", args.public_key)
+    elif args.mode == "site":
+        website(args.input or sorted(DIST.glob("*/packages.json")), args.output, args.asset_urls, args.signing_key)
     else:
-        website(args.input or sorted(DIST.glob("*/packages.json")), args.output)
+        generate_key_pair(args.private_key, args.public_key)
 
 
 if __name__ == "__main__":

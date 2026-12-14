@@ -38,10 +38,12 @@ function packageCard(item, version, withChecksum) {
   const link = node("a", "Download", "download");
   const url = new URL(item.url, document.baseURI);
   const localPreview = location.protocol === "file:" && url.protocol === "file:";
-  if (!localPreview && (url.origin !== location.origin || !["http:", "https:"].includes(url.protocol))) {
-    throw new Error("Download URL must be hosted alongside the release feed");
+  const localHttp = url.origin === location.origin && url.protocol === "http:";
+  if ((!localPreview && !localHttp && url.protocol !== "https:") || url.username || url.password) {
+    throw new Error("Download URL must use HTTPS");
   }
   link.href = url.href;
+  if (localPreview || url.origin === location.origin) link.download = "";
   link.setAttribute("aria-label", `Download ${title} for ${platformLabel(item.platform)}`);
   card.append(heading, link);
   if (withChecksum) {

@@ -1,0 +1,17 @@
+{
+  "adapter": "example",
+  "settings": {"target": 3, "fixture": "square-v1"},
+  "qualification": "worker-test.json",
+  "space": {"value": [0, 1, 2, 3, 4, 5]},
+  "seeds": [{"value": 2}, {"value": 3}],
+  "objectives": {"error": {"direction": "min", "scale": 1}},
+  "budget": 6,
+  "attempts": 2,
+  "threads": 1,
+  "seconds": 10,
+  "verify_seconds": 10,
+  "memory_mb": 64,
+  "disk_mb": 64,
+  "require_artifact": false,
+  "screen": false
+}

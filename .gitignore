@@ -11,4 +11,5 @@ worker-state/
 *.sqlite-journal
 *.sqlite.lock
 *.key
+*.private.pem
 verified-*/
