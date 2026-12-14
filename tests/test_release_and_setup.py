@@ -76,6 +76,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((stage / "result.json").is_file())
         self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
 
+    def test_feed_behind_redirects_like_github_releases(self):
+        self.publish("0.3.0")
+        storage = self.site / "storage"
+        storage.mkdir()
+        hidden = {"releases.json": "a1", "releases.json.sig": "b2", "package.zip": "c3"}
+        for name, blob in hidden.items():
+            (self.site / name).replace(storage / blob)
+
+        class Redirects(SimpleHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.removeprefix("/latest/download/")
+                if name in hidden:
+                    self.send_response(302)
+                    self.send_header("Location", f"/storage/{hidden[name]}?token=signed")
+                    self.end_headers()
+                    return
+                super().do_GET()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Redirects, directory=str(self.site)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        feed = f"http://127.0.0.1:{server.server_port}/latest/download/releases.json"
+        release = release_candidate(feed, "worker", "0.2.0", "windows-x64", self.public)
+        self.assertEqual(release.url, f"http://127.0.0.1:{server.server_port}/latest/download/package.zip")
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+        self.assertTrue(stage.is_dir())
+
     def test_tampering_and_path_traversal_cannot_replace_app(self):
         url = self.publish("0.3.0")
         file = self.site / "releases.json"
