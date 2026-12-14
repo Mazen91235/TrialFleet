@@ -1,0 +1,116 @@
+# PPA Coordinator
+
+Run a finite experiment campaign across your machine and teammates’ machines. The coordinator proposes trials, allocates leases, stores results and publishes a Pareto front. Workers execute a locally configured evaluator and return resource telemetry, logs and artifacts.
+
+## Quick demo
+
+Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal and the PPA adapter. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python app.py
+```
+
+Open **Devices → Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
+
+## Prepare the accelerator campaign
+
+The supplied campaign uses the completed `dev` revision `e88f905088d6398b7e7e3e898a2dea737873b1ca`. Every worker needs that commit in its own clone. Keep the clone and worker spool on the Linux filesystem when using WSL2. The desktop can run on Windows.
+
+Copy this `Agent` folder to the worker. In its Linux login shell, point the evaluator to the existing course installation. The shell path is optional if LibreLane 3.0.14 is already on PATH. The PDK path defaults to the Ciel layout below. The course adapter requires Icarus and VVP 12.
+
+```bash
+cd ~/Agent
+export AGENT_PPA_REPO="$HOME/Systolic-Convolution-Accelerator"
+export AGENT_PDK_ROOT="$HOME/.ciel/ciel/sky130/versions/8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
+export LIBRELANE_SHELL="$HOME/librelane/shell.nix"
+python3 evaluate.py preflight e88f905088d6398b7e7e3e898a2dea737873b1ca
+```
+
+If Icarus resolves to a different installation, set `IVERILOG` and `VVP` to the version 12 executables. Pass preflight on each machine before adding it. Start each machine with one slot and up to four threads. The campaign has dispatch floors of 8 GiB available RAM and disk. The flow's actual peaks and retained runs may need substantially more space.
+
+Start the PPA desktop on the coordinator in paused mode using a dedicated database.
+
+```powershell
+python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev.sqlite
+```
+
+The sample budgets 20 logical trials across clock period, synthesis strategy, placement density and macro-safe die presets. It allows up to four hours per verified trial, including unit and RTL system tests, course signoff checks, and gate-level public, regression and reference tests. It ranks verified configurations by the mean of their baseline-relative time, area and energy, and shows the Pareto trade-offs. Course grading also depends on the comparison cohort and the grader’s hidden tests.
+
+Optionally set an ISO 8601 `deadline` with an explicit offset in a copy of the manifest before the first launch. The coordinator stops offering trials when their configured runtime allowance no longer fits. A changed space, baseline weights or source revision needs a fresh database. An RTL variant can use a separate campaign pinned to its reviewed commit. The evaluator modifies the configuration in an isolated source snapshot. Relative geometry presets resolve to explicit die coordinates while preserving baseline SRAM placements and halos. Changing die dimensions can change routing, timing and power. The scored area counts standard-cell and macro instances.
+
+## Run the four-point clock probe
+
+Use a fresh database for the campaign. Its four verified trials vary only `CLOCK_PERIOD` at 25, 20, 18 and 17 ns. It starts paused.
+
+```powershell
+python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe.sqlite
+```
+
+1. Have each worker pass PPA preflight. Enroll teammates using **Devices → Add device**. Start just one worker in the probe, with one slot and four threads, for the baseline check. Other workers can be enrolled while their processes remain stopped.
+2. Select **Start dispatch**. Confirm the first attempt is the 25 ns case in **Trials and attempts**, then select **Pause dispatch** while it runs. It can finish and upload evidence during the pause. The next clock would otherwise be dispatched as soon as an eligible worker was available.
+3. Require a verified pass, clean course signoff, full GLS and a successful **Export best**. Compare the exported `manifest.json` and the `base_p25` row in the accelerator repository's `results.csv` at the pinned revision. The published reference has exactly 20,693 cycles, a 17.387 ns effective period, 0.3598 ms time, 0.962504 mm² instance area, and 7.016 µJ energy. Use a 0.1% relative comparison band for these four rounded physical metrics. Report any differences and keep dispatch paused if the run fails or falls outside that band. Compare numerical results and signoff. An archive hash verifies transfer integrity.
+4. Once the baseline is confirmed, bring the other workers online and resume dispatch. The 25 ns configuration is one logical trial for the campaign; additional attempts only occur if it needs a retry. A separate repeat is useful when a worker's environment differs or if cross-machine reproducibility needs investigation.
+
+## Add a device
+
+1. Open **Devices → Add device**, enter its name and create a credential. **Show worker setup** expands instructions for Linux, WSL2 and Codespaces.
+2. Send the Agent folder and that device's credential privately. Create a plain-text `device.token` on the worker containing the copied value. On Linux run `chmod 600 device.token`.
+3. Choose a loopback/SSH route or a verified HTTPS endpoint.
+4. From the worker's regular shell, run:
+
+```bash
+python3 worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
+```
+
+Check that the device goes **Online** and reports resources above the campaign floors. Start dispatch once your workers have checked in. Removing a device revokes its active leases and permits their trials to be assigned again. Enroll it again to issue a new credential.
+
+### Loopback and SSH
+
+On a Linux coordinator, another terminal on the same machine can use loopback. Windows and WSL2 can use loopback directly when mirrored networking allows the Linux process to reach the Windows service. For a Windows coordinator and a WSL2 worker on the **same physical machine** in NAT mode, append `--windows-python /mnt/c/Python312/python.exe` to the worker command. Change the path to match the host's Python installation. This uses WSL interop to reach the Windows coordinator's loopback and needs no listener on the LAN. For remote teammates, use SSH or HTTPS. A teammate with authorized SSH access to the coordinator can run this on their worker:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 user@coordinator
+```
+
+If the coordinator has SSH access to the worker, run the reverse tunnel on the coordinator:
+
+```bash
+ssh -N -R 127.0.0.1:8765:127.0.0.1:8765 user@worker
+```
+
+For a private Codespace that you already have access to, run the reverse tunnel from the coordinator using GitHub CLI. Then use the ordinary loopback worker command in the Codespace. Keep its spool under a persistent `/workspaces` directory and account for Codespace suspension.
+
+```bash
+gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
+```
+
+### HTTPS
+
+For direct LAN or private-network access, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
+
+```powershell
+python app.py --campaign campaigns/ppa-dev.json --db .state/ppa-dev.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
+```
+
+Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-ca.pem` for a private signing CA. Both ends require TLS for direct remote connections. A disabled worker can still upload late logs from attempts it owned. Late outcomes cannot affect rankings.
+
+## Monitor, resume and finish
+
+- **Trials and attempts** lists completed, failed and reassigned work. Open an attempt for settings, validation evidence and its live log tail. Export a history CSV for analysis. **Trade-offs** lists nondominated, verified attempts.
+- **Devices** refreshes regularly. Open a worker to see its latest resource sample, processes, history and best verified attempt. Linux provides process-tree CPU, RSS and observed I/O through procfs or `psutil`. On Windows, install optional `psutil` for process counters. NVIDIA inventory and utilization describe the entire GPU. Per-process VRAM is shown when `nvidia-smi` exposes an allocation for a PID in the trial. Process-tree CPU uses 100% per logical core. Observed I/O may drop when child processes exit.
+- **Pause dispatch** lets in-flight evaluations finish. Workers reconnect at 30, 60, 120, 240, 480, 960 and then 1920 seconds. OOM failures lower slot limits and retry with fewer threads. Three successes permit a one-slot increase up to the worker's configured cap. The thresholds gate scheduling. Host or cgroup policy controls hard resource enforcement.
+- Reopen the app with the same manifest and database after reboot. Restart each worker with the same credential and spool. SQLite preserves campaign decisions, received logs, verified artifacts, rankings and journal state. A live worker can renew its lease if it reconnects before expiry. Work interrupted after expiry goes back to the pool and starts its flow from the beginning. To keep the coordinator reachable with the desktop closed, enable dispatch and reopen the same command with `--headless`. Use one coordinator process for each database and port. Arrange OS startup separately if needed.
+- **Commit verified improvements to local Git journal** records accepted improvements in `.state/ppa-dev-best-records` for the sample database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
+- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
+
+## Adapt the project
+
+Use the [repo-local onboarding skill](skills/adapt-coordinator/SKILL.md). An operator can advertise a custom evaluator using `--adapter-name NAME --adapter-command ...`. Put `--adapter-command` after the worker's own options and follow it with the evaluator's command and flags. The trusted local argv receives an absolute `request.json` path as its final argument. The request includes parameters, phase, source settings, trial ID, wall-time limit and thread budget. The current directory is the attempt spool. Write `result.json` atomically and use stdout/stderr for logs.
+
+- Report `status` as `passed`, `failed`, `oom`, `timeout`, `environment`, or `interrupted`. Include a `reason` for failures and named finite `metrics` for a pass. For `verify`, set `validated: true` when the campaign's correctness tests pass.
+- For artifact-backed verification, write `artifact.tar.gz` beside the request and pass its SHA-256 as `artifact_sha`. Include effective settings and build/test evidence. For ML, score search trials on validation data and reserve held-out test reporting for the chosen setup.
+- Compare equal-budget search policies against random and grid over multiple seeds. Report best-so-far, Pareto results and time to target. For coordinator throughput, hold work constant and compare verified trials/hour, utilization, reassignments and time to recover for one versus several workers. Include a modest real workload before claiming real compute savings.
+
+Run `python benchmark.py --seeds 12 --budget 32` for a reproducible synthetic comparison. The output includes the per-policy hit rate for a known optimum and median best-so-far curve. This workload measures proposal quality on one synthetic surface.

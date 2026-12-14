@@ -1,0 +1,29 @@
+{
+  "adapter": "ppa",
+  "settings": {"revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca"},
+  "space": {
+    "CLOCK_PERIOD": [25, 20, 18, 17]
+  },
+  "seeds": [
+    {"CLOCK_PERIOD": 25},
+    {"CLOCK_PERIOD": 20},
+    {"CLOCK_PERIOD": 18},
+    {"CLOCK_PERIOD": 17}
+  ],
+  "objectives": {
+    "time_ms": {"direction": "min", "scale": 0.3598, "positive": true},
+    "area_mm2": {"direction": "min", "scale": 0.962504, "positive": true},
+    "energy_uJ": {"direction": "min", "scale": 7.016, "positive": true}
+  },
+  "budget": 4,
+  "attempts": 4,
+  "memory_mb": 8192,
+  "disk_mb": 8192,
+  "threads": 4,
+  "seconds": 10800,
+  "verify_seconds": 14400,
+  "screen": false,
+  "seed": 108,
+  "require_artifact": true,
+  "artifact_limit_mb": 512
+}

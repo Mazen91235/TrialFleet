@@ -1,0 +1,165 @@
+"""Outbound worker API. Bind plain HTTP to loopback or configure TLS."""
+import base64
+import io
+import ipaddress
+import json
+import os
+import ssl
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+def loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
+    if (not loopback(bind) and not cert) or bool(cert) != bool(key):
+        raise ValueError("Non-loopback binding requires a TLS certificate and key")
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(15)
+
+        def reply(self, code, data):
+            body = json.dumps(data, allow_nan=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+        def handle(self):
+            try:
+                super().handle()
+            except (ssl.SSLError, ConnectionError):
+                # Abandoned connections and rejected TLS handshakes have no request to process.
+                pass
+
+        def do_POST(self):
+            device, _, token = self.headers.get("Authorization", "").removeprefix("Bearer ").partition(".")
+            if not store.authenticate(device, token, enabled=False):
+                self.reply(401, {"error": "Invalid device credentials"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 1500000:
+                    raise ValueError("Invalid request length")
+                data = json.loads(self.rfile.read(size))
+                if self.path == "/poll":
+                    result = store.poll(device, data["health"], data["leases"])
+                elif self.path == "/chunk":
+                    result = store.upload(device, data["lease"], data["kind"], data["offset"],
+                                          base64.b64decode(data["data"], validate=True))
+                elif self.path == "/finish":
+                    result = store.finish(device, data["lease"], data["result"])
+                else:
+                    self.reply(404, {"error": "Unknown operation"})
+                    return
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                self.reply(400, {"error": str(exc)})
+                return
+            self.reply(200, result)
+
+    http = ThreadingHTTPServer((bind, port), Handler)
+    if cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        http.socket = context.wrap_socket(http.socket, server_side=True, do_handshake_on_connect=False)
+    return http
+
+
+class Client:
+    def __init__(self, endpoint, credential, ca=None, windows_python=None):
+        url = urllib.parse.urlparse(endpoint)
+        if (url.scheme != "https" and (url.scheme != "http" or not loopback(url.hostname))) or not url.netloc:
+            raise ValueError("Use HTTPS or a loopback HTTP endpoint carried inside a tunnel")
+        if url.username or url.password or url.query or url.fragment or url.path not in ("", "/"):
+            raise ValueError("Expected a coordinator origin without credentials or path")
+        self.endpoint = endpoint.rstrip("/")
+        self.credential = credential
+        self.windows_python = windows_python
+        if windows_python and (url.scheme != "http" or url.hostname != "127.0.0.1" or
+                               os.name == "nt" or not Path("/mnt/c").is_dir()):
+            raise ValueError("The WSL bridge requires a Windows Python executable and http://127.0.0.1")
+        context = ssl.create_default_context(cafile=ca)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=context),
+                                                  RejectRedirects())
+
+    def call(self, operation, **data):
+        if self.windows_python:
+            return self.windows_call(operation, data)
+        request = urllib.request.Request(self.endpoint + "/" + operation, json.dumps(data).encode(),
+                                         {"Authorization": "Bearer " + self.credential,
+                                          "Content-Type": "application/json"})
+        with self.opener.open(request, timeout=12) as response:
+            return json.load(response)
+
+    def windows_call(self, operation, data):
+        """WSL interop sends a worker request to the Windows host's loopback."""
+        try:
+            output = subprocess.run([self.windows_python, "-I", "-c", WINDOWS_LOOPBACK],
+                                    input=json.dumps({"endpoint": self.endpoint, "operation": operation,
+                                                      "credential": self.credential, "data": data}),
+                                    cwd="/mnt/c", encoding="utf-8", capture_output=True, timeout=16,
+                                    check=True)
+            response = json.loads(output.stdout)
+        except (ValueError, subprocess.SubprocessError) as exc:
+            raise OSError("Windows loopback relay failed") from exc
+        if response["code"] != 200:
+            raise urllib.error.HTTPError(self.endpoint, response["code"], "Windows loopback response",
+                                         None, io.BytesIO(response["body"].encode()))
+        return json.loads(response["body"])
+
+    def chunk(self, lease, kind, offset, data):
+        return self.call("chunk", lease=lease, kind=kind, offset=offset,
+                         data=base64.b64encode(data).decode("ascii"))
+
+
+class RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Coordinator redirected a credentialed request",
+                                     headers, fp)
+
+
+WINDOWS_LOOPBACK = """
+import json, sys, urllib.error, urllib.parse, urllib.request
+
+class RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+data = json.load(sys.stdin)
+endpoint = urllib.parse.urlparse(data["endpoint"])
+if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1":
+    raise ValueError("Expected Windows loopback")
+if data["operation"] not in ("poll", "chunk", "finish"):
+    raise ValueError("Unknown operation")
+origin = f"http://127.0.0.1:{endpoint.port or 80}"
+request = urllib.request.Request(origin + "/" + data["operation"], json.dumps(data["data"]).encode(),
+                                 {"Authorization": "Bearer " + data["credential"],
+                                  "Content-Type": "application/json"})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirects())
+try:
+    with opener.open(request, timeout=12) as response:
+        result = {"code": response.status, "body": response.read().decode("utf-8")}
+except urllib.error.HTTPError as response:
+    result = {"code": response.code, "body": response.read().decode("utf-8", errors="replace")}
+except OSError:
+    result = {"code": 503, "body": "Windows coordinator unavailable"}
+print(json.dumps(result))
+"""
