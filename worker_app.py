@@ -182,8 +182,8 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     settings = home / "worker-settings.json"
     saved = safe_read(settings)
-    window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.")
-    window.geometry(f"1020x{min(840, window.winfo_screenheight() - 90)}")
+    window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.",
+                                  size=(1020, 840))
     notebook = ttk.Notebook(outer)
     notebook.pack(fill="both", expand=True)
     setup = ttk.Frame(notebook, padding=12)
@@ -571,8 +571,8 @@ def main():
         assert len(notebook.tabs()) == 2
         format_test = describe_health({"cpu_pct": 20, "cpus": 8})
         assert "20%" in format_test
-        window.after(100, lambda: walk_tour(worker_tour))
-        window.after(300, window.destroy)
+        walk_tour(worker_tour)
+        window.after(100, window.destroy)
     else:
         require_latest(window, "worker", lambda: (variables["state"].get(), variables["credential"].get(),
                                                   variables["evaluator"].get()),
