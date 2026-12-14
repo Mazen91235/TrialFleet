@@ -215,6 +215,9 @@ def validate_campaign(campaign):
         if (not isinstance(limits, dict) or not limits or limits.keys() - {"min", "max"} or
                 not all(_number(value) for value in limits.values())):
             raise ValueError(f"Constraint {name} needs a finite min, max or both")
+    for key in ("score_label", "score_metric"):
+        if key in campaign and (not isinstance(campaign[key], str) or not campaign[key].strip()):
+            raise ValueError(f"{key} must be a non-empty string")
     for key in ("budget", "seconds", "memory_mb", "disk_mb"):
         if not isinstance(campaign.get(key), int) or campaign[key] < 1:
             raise ValueError(f"Expected a positive integer for {key}")

@@ -17,6 +17,8 @@
     "val_accuracy": {"direction": "max", "scale": 0.05, "weight": 1},
     "train_seconds": {"direction": "min", "scale": 10, "weight": 0.25}
   },
+  "score_label": "Best val accuracy",
+  "score_metric": "val_accuracy",
   "constraints": {"val_accuracy": {"min": 0.5}},
   "policy": "auto",
   "budget": 40,

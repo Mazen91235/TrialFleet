@@ -64,6 +64,8 @@
       "weight": 0.25
     }
   },
+  "score_label": "Best val accuracy",
+  "score_metric": "val_accuracy",
   "constraints": {
     "val_accuracy": {
       "min": 0.5

@@ -117,9 +117,14 @@ def desktop(store, args, coordinator, errors):
     cards = ttk.Frame(outer)
     cards.pack(fill="x", pady=(16, 12))
     objectives = store.campaign["objectives"]
-    primary = max(objectives, key=lambda name: objectives[name].get("weight", 1)
-                  if isinstance(objectives[name], dict) else 1)
-    for column, (key, label) in enumerate(((("best", f"Best {primary.replace('_', ' ')}")), ("trials", "Trials passed"),
+    # The headline card shows the best trial's "score_metric" under "score_label".
+    # Without them it shows the single heaviest objective, or the combined score
+    # when objectives tie (for example equal-weight PPA metrics).
+    weights = {name: spec.get("weight", 1) if isinstance(spec, dict) else 1 for name, spec in objectives.items()}
+    heaviest = [name for name, weight in weights.items() if weight == max(weights.values())]
+    primary = store.campaign.get("score_metric") or (heaviest[0] if len(heaviest) == 1 else None)
+    best_label = store.campaign.get("score_label") or "Best score"
+    for column, (key, label) in enumerate(((("best", best_label)), ("trials", "Trials passed"),
                                            ("running", "Running now"), ("workers", "Workers online"))):
         cards.columnconfigure(column, weight=1, uniform="kpi")
         stat_card(cards, label, kpi[key], accent=key == "best").grid(

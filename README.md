@@ -112,6 +112,7 @@ if __name__ == "__main__":
     "train_seconds": {"direction": "min", "scale": 10, "weight": 0.25}
   },
   "constraints": {"val_accuracy": {"min": 0.5}},
+  "score_label": "Best val accuracy", "score_metric": "val_accuracy",
   "gpus": 1, "budget": 40, "seconds": 600, "threads": 4
 }
 ```
