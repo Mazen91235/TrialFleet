@@ -144,7 +144,9 @@ def handoff(stage, app):
 def detached():
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
     if os.name == "nt":
-        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, "env": env}
+        from desktop_runtime import outlive_app_flags
+        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP |
+                outlive_app_flags(), "env": env}
     return {"start_new_session": True, "env": env}
 
 

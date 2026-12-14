@@ -16,7 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 from protocol import server
-from desktop_runtime import hidden_window, worker_command
+from desktop_runtime import hidden_window, spawn_child, stop_child, worker_command
 from records import export, journal
 from runtime_config import validate_timing
 from join import make_code, self_signed_pem, worker_endpoint
@@ -587,15 +587,19 @@ def desktop(store, args, coordinator, errors):
         if args.cert or args.bind != "127.0.0.1":
             set_status("Use Add device instructions for this coordinator endpoint.")
             return
+        stop_file = folder / "worker.stop"
         args_list = [*worker_command(), "--credential-file", str(token.resolve()),
-                     "--state", str(folder.resolve()), "--endpoint", f"http://127.0.0.1:{args.port}"]
+                     "--state", str(folder.resolve()), "--endpoint", f"http://127.0.0.1:{args.port}",
+                     "--stop-file", str(stop_file.resolve())]
         flags = hidden_window()
         if local_process[0] and local_process[0].poll() is None:
             set_status("Local worker is already running.")
             return
+        stop_file.unlink(missing_ok=True)
+        local_stop[0] = stop_file
         with (folder / "worker.log").open("ab") as file:
-            local_process[0] = subprocess.Popen(args_list, stdout=file, stderr=subprocess.STDOUT,
-                                                stdin=subprocess.DEVNULL, creationflags=flags)
+            local_process[0] = spawn_child(args_list, stdout=file, stderr=subprocess.STDOUT,
+                                           stdin=subprocess.DEVNULL, creationflags=flags)
         set_status("Started the local mock worker.")
 
     def export_csv():
@@ -624,6 +628,7 @@ def desktop(store, args, coordinator, errors):
     ttk.Button(device_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=(0, 6))
     ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
     local_process = [None]
+    local_stop = [None]
     if store.campaign["adapter"] == "mock":
         ttk.Button(device_tools, text="Start local mock worker", command=start_mock_worker).pack(side="right")
     history_view.bind("<Double-1>", lambda _event: show_attempt())
@@ -808,6 +813,29 @@ def desktop(store, args, coordinator, errors):
     dashboard_tour = Tour(window, tour_steps, "coordinator-dashboard")
     tour_button(bar, lambda: dashboard_tour.start()).pack(side="right", padx=(0, 12))
     offer(window, dashboard_tour, smoke=args.gui_smoke)
+
+    def close_dashboard():
+        """Closing never leaves work running: confirm, stop the local worker, then exit."""
+        running = sum(row["status"] == "running" for row in model["attempts"].values())
+        local = bool(local_process[0] and local_process[0].poll() is None)
+        if running or local:
+            lines = []
+            if running:
+                lines.append(f"{running} trial{'s are' if running != 1 else ' is'} running. Closing the coordinator "
+                             "interrupts them: workers stop a trial once they lose contact, and the trial is handed "
+                             "out again when you reopen this campaign.")
+            if local:
+                lines.append("The local mock worker on this computer will stop now.")
+            if not messagebox.askyesno("Close TrialFleet Coordinator", "\n\n".join(lines) + "\n\nClose anyway?",
+                                       icon="warning", default="no", parent=window):
+                return
+        set_status("Stopping…")
+        window.configure(cursor="watch")
+        window.update()
+        stop_child(local_process[0], local_stop[0], tick=window.update)
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close_dashboard)
     refresh_state()
     refresh()
     if args.gui_smoke:
@@ -845,6 +873,7 @@ def desktop(store, args, coordinator, errors):
         hold = float(os.environ.get("TRIALFLEET_SMOKE_HOLD", "0"))
         window.after(int(hold * 1000) or 350, window.destroy)
     window.mainloop()
+    stop_child(local_process[0], local_stop[0])
 
 
 def main(argv=None):
