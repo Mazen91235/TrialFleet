@@ -29,7 +29,8 @@ def launch_window(title, description):
     outer = ttk.Frame(window, padding=(24, 20))
     outer.pack(fill="both", expand=True)
     heading = ttk.Frame(outer)
-    heading.pack(anchor="w")
+    heading.pack(fill="x")
+    window.header_bar = heading
     product, _, role = title.partition(" ")
     ttk.Label(heading, text="◆", style="Brand.TLabel").pack(side="left", padx=(0, 8))
     ttk.Label(heading, text=product, style="Title.TLabel").pack(side="left")

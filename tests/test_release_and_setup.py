@@ -29,9 +29,12 @@ class ReleaseTests(unittest.TestCase):
         self.key = self.root / "private.pem"
         self.public = self.root / "public.pem"
         generate_key_pair(self.key, self.public)
-        self.installation = self.root / "trialfleet-worker"
+        # Windows "Extract All" names the folder after the archive; updates must still work.
+        self.installation = self.root / "trialfleet-worker-0.3.0-windows-x64"
         self.installation.mkdir()
         (self.installation / "old.txt").write_text("old app")
+        (self.installation / "trialfleet-worker.exe").write_bytes(b"old executable")
+        (self.installation / "_internal").mkdir()
         self.site = self.root / "site"
         self.site.mkdir()
         self.user_state = self.root / "workers.sqlite"

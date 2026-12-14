@@ -7,9 +7,10 @@ from tkinter import messagebox, ttk
 
 import app
 from desktop_fields import add_field, launch_window
+from desktop_tour import Step, Tour, offer, tour_button, walk_tour
 from join import ensure_certificate
 from desktop_runtime import ROOT, state_home
-from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
+from desktop_updates import VERSION, configure_feed, configure_key, require_latest
 from runtime_config import DEFAULT_TIMING, validate_timing
 from search import load_campaign
 from worker import write
@@ -71,8 +72,11 @@ def main():
         add_field(tuning, index, title, timing_values[key])
     ttk.Label(tuning, text="Connection settings apply when you open a campaign.",
               style="Muted.TLabel").grid(row=8, column=1, sticky="w", pady=(6, 0))
-    ttk.Button(tuning, text="Trusted update key", command=lambda: configure_key(window)).grid(
-        row=9, column=1, sticky="w", pady=6)
+    update_tools = ttk.Frame(tuning)
+    update_tools.grid(row=9, column=1, sticky="w", pady=6)
+    ttk.Button(update_tools, text="Release feed", command=lambda: configure_feed(window)).pack(side="left")
+    ttk.Button(update_tools, text="Trusted update key", command=lambda: configure_key(window)).pack(
+        side="left", padx=8)
     selection = {}
 
     def start():
@@ -110,17 +114,78 @@ def main():
 
     actions = ttk.Frame(outer)
     actions.pack(side="bottom", fill="x", pady=16, before=tabs)
-    ttk.Button(actions, text="Open campaign", style="Primary.TButton", command=start).pack(side="left")
-    update = ttk.Button(actions, text="Check for updates",
-                        command=lambda: check_updates(window, "coordinator", lambda: data_outside_installation(
-                            variables["db"].get(), variables["workers_db"].get(), variables["policy"].get())))
-    update.pack(side="left", padx=8)
-    watch_updates(window, "coordinator", update)
-    ttk.Button(actions, text="Release feed", command=lambda: configure_feed(window)).pack(side="left")
+    open_button = ttk.Button(actions, text="Open campaign", style="Primary.TButton", command=start)
+    open_button.pack(side="left")
+
+    def row(frame, index):
+        return frame.grid_slaves(row=index)
+
+    def campaign_note():
+        path = variables["campaign"].get().strip()
+        if Path(path).name == "mock.json":
+            return ("The **demo campaign** is selected: a small made-up problem that runs in seconds on this "
+                    "computer. It's the best way to learn the app, so keep it for your first run.")
+        return f"You selected **{app.campaign_label(path)}**. For a first try, the demo `campaigns/mock.json` needs no setup."
+
+    launcher_steps = [
+        Step(hero=True, next_label="Start the tour", title="Welcome to TrialFleet", body=(
+            "TrialFleet runs many independent experiments (**trials**) across all your computers and keeps the "
+            "best **verified** result: model settings, chip-design flow options, simulation parameters, anything "
+            "that produces a score.\n\n"
+            "The **Coordinator** is the brain: it decides what to try next, hands trials to workers and records "
+            "every result. This first window chooses which experiment to run.\n\n"
+            "Use ← → to move and Esc to leave.")),
+        Step(title="What you need", body=(
+            "- **A campaign file** (JSON): the knobs to tune, the goals to optimise and a trial budget. "
+            "The demo one is already selected.\n"
+            "- **Two data files** that TrialFleet creates for you: a results database and a worker registry.\n"
+            "- **Optional:** a worker test and a custom search policy.\n"
+            "- **Workers:** this computer (for the demo), or others running the TrialFleet Worker app.\n\n"
+            "To bring your own project, copy `examples/quickstart` or follow the team setup guide on the website.")),
+        Step(section="Campaign", title="Campaign JSON", target=lambda: row(fields, 0), side="below",
+             before=lambda: tabs.select(fields), body=lambda: campaign_note() + (
+            "\n\nIt lists the **space** (each knob's choices or range), the **objectives** (e.g. maximise "
+            "accuracy, minimise time), optional **constraints**, and the **budget** of trials.")),
+        Step(section="Campaign", title="Results database", target=lambda: row(fields, 1), side="below", body=(
+            "Where every trial, log and verified result is stored. Reopen the **same file** to resume a campaign. "
+            "Use a **new file** whenever you change the campaign's knobs or goals.")),
+        Step(section="Campaign", title="Worker registry", target=lambda: row(fields, 2), side="below", body=(
+            "Remembers the computers you added and whether they passed their worker test, so they carry over "
+            "from one campaign to the next. Keep using the same file.")),
+        Step(section="Campaign", title="Optional files", target=lambda: row(fields, 3) + row(fields, 4),
+             side="below", body=(
+            "- **Python policy**: your own `propose()` function instead of the built-in TPE search. Leave empty "
+            "unless you know you need it.\n"
+            "- **Worker test JSON**: a known setting and the result every worker must reproduce before it gets "
+            "real work. Campaigns can name one themselves.")),
+        Step(section="Network", title="Workers on other computers?", target=lambda: row(fields, 5) + row(fields, 6),
+             side="below", body=(
+            "Tick this when any worker runs on a **different computer**. TrialFleet then listens on your network "
+            "over HTTPS with a certificate it makes for you. Nothing to configure.\n\n"
+            "Leave it off when everything runs on this computer, like the demo. If Windows asks about network "
+            "access, choose **Allow**.")),
+        Step(section="Settings", title="Connection settings", before=lambda: tabs.select(tuning),
+             target=lambda: tuning, side="below", pad=0, body=(
+            "Port, your own TLS certificate, how often workers check in and when they count as offline. "
+            "The defaults suit almost everyone.\n\n"
+            "Updates are automatic: the app checks at startup and asks you to update when a new version is out.")),
+        Step(section="Start", title="Open the campaign", before=lambda: tabs.select(fields),
+             target=lambda: open_button, side="above", next_label="Close", action=("Open campaign", start), body=(
+            "This opens the **dashboard**, which has its own short tour: adding workers, starting the search "
+            "and reading the results.\n\n"
+            "Replay this tour any time with **? Take the tour**.")),
+    ]
+    launcher_tour = Tour(window, launcher_steps, "coordinator-launcher")
+    tour_button(window.header_bar, lambda: launcher_tour.start()).pack(side="right")
     ttk.Label(actions, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
     if smoke:
-        assert len(fields.grid_slaves()) >= 17 and len(tuning.grid_slaves()) >= 16
-        window.after(300, window.destroy)
+        assert len(fields.grid_slaves()) >= 17 and len(tuning.grid_slaves()) >= 15
+        window.after(100, lambda: walk_tour(launcher_tour))
+        window.after(900, window.destroy)
+    else:
+        require_latest(window, "coordinator", lambda: (variables["db"].get(), variables["workers_db"].get(),
+                                                       variables["policy"].get()),
+                       then=lambda: offer(window, launcher_tour))
     mark_ready()
     window.mainloop()
     if selection:

@@ -9,7 +9,6 @@ import threading
 import sys
 import urllib.parse
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 from desktop_runtime import FROZEN, ROOT, state_home
@@ -160,121 +159,111 @@ def configure_feed(parent):
         messagebox.showerror("Update feed", str(exc), parent=parent)
 
 
-def watch_updates(parent, product, button):
-    from queue import Empty, Queue
-
-    def check():
-        feed = saved_feed()
-        if not feed:
-            parent.after(900000, check)
-            return
-        key = trusted_key()
-        results = Queue()
-
-        def request():
-            try:
-                results.put(bool(release_candidate(feed, product, public_key=key)))
-            except (OSError, ValueError, KeyError, TypeError, ImportError):
-                results.put(False)
-
-        def refresh():
-            try:
-                available = results.get_nowait()
-            except Empty:
-                parent.after(180, refresh)
-                return
-            button.configure(text="Download update" if available else "Check for updates")
-            parent.after(900000, check)
-
-        threading.Thread(target=request, daemon=True).start()
-        parent.after(180, refresh)
-
-    parent.after(900, check)
-
-
-def check_updates(parent, product, ready_to_install=lambda: True):
+def install_update(parent, product, result, on_failure=None):
+    """Download, verify and stage `result`, then hand over to the installer and close."""
     from queue import Empty, Queue
     from tkinter import Toplevel, messagebox, ttk
 
-    feed = saved_feed() or configure_feed(parent)
-    if not feed:
-        return
-    queue = Queue()
-    key = trusted_key()
-    auto_install = bool(FROZEN and key)
+    progress = Toplevel(parent)
+    progress.title("Updating TrialFleet")
+    progress.transient(parent)
+    progress.grab_set()
+    progress.protocol("WM_DELETE_WINDOW", lambda: None)
+    ttk.Label(progress, padding=18, text=f"Downloading and verifying version {result.version}…").pack()
+    bar = ttk.Progressbar(progress, mode="indeterminate", length=320)
+    bar.pack(padx=18, pady=(0, 18))
+    bar.start(100)
+    outcomes = Queue()
 
-    def request():
+    def prepare():
         try:
-            queue.put((release_candidate(feed, product, public_key=key), None))
-        except (OSError, ValueError, KeyError, TypeError, ImportError) as exc:
-            queue.put((None, str(exc)))
+            stage = stage_package(result, product, Path(sys.executable).resolve().parent, open_url, os.name == "nt")
+            outcomes.put((stage, None))
+        except Exception as exc:
+            outcomes.put((None, str(exc)))
 
-    def install(result):
-        if not ready_to_install():
-            messagebox.showinfo("Update paused", "Pause dispatch, finish active trials and stop any local "
-                                "worker session. Keep user data outside the extracted app folder.", parent=parent)
+    def finish():
+        try:
+            stage, problem = outcomes.get_nowait()
+        except Empty:
+            parent.after(100, finish)
             return
-        progress = Toplevel(parent)
-        progress.title("Download update")
-        progress.transient(parent)
-        progress.grab_set()
-        progress.protocol("WM_DELETE_WINDOW", lambda: None)
-        ttk.Label(progress, padding=18, text=f"Downloading and verifying version {result.version}…").pack()
-        bar = ttk.Progressbar(progress, mode="indeterminate", length=280)
-        bar.pack(padx=18, pady=(0, 18))
-        bar.start(100)
-        outcomes = Queue()
-
-        def prepare():
-            try:
-                stage = stage_package(result, product, Path(sys.executable).resolve().parent, open_url, os.name == "nt")
-                outcomes.put((stage, None))
-            except Exception as exc:
-                outcomes.put((None, str(exc)))
-
-        def finish():
-            try:
-                stage, problem = outcomes.get_nowait()
-            except Empty:
-                parent.after(100, finish)
-                return
-            progress.destroy()
-            if problem:
-                messagebox.showerror("Update download", problem, parent=parent)
-                return
-            if not ready_to_install():
-                messagebox.showinfo("Update paused", "The package is verified. Finish the current work before installing.",
-                                    parent=parent)
-                return
+        progress.destroy()
+        if not problem:
             try:
                 handoff(stage, product)
             except (OSError, ValueError, RuntimeError) as exc:
-                messagebox.showerror("Update installation", str(exc), parent=parent)
-                return
-            parent.destroy()
-
-        threading.Thread(target=prepare, daemon=True).start()
-        parent.after(100, finish)
-
-    def show():
-        try:
-            result, error = queue.get_nowait()
-        except Empty:
-            parent.after(100, show)
+                problem = str(exc)
+        if problem:
+            messagebox.showerror("Update failed", problem, parent=parent)
+            if on_failure:
+                on_failure(problem)
             return
-        if error:
-            messagebox.showerror("Update check", error, parent=parent)
-        elif not result:
-            messagebox.showinfo("Update check", f"Version {VERSION} is current on this feed.", parent=parent)
-        elif auto_install:
-            if messagebox.askyesno("Download update", f"Download and install version {result.version}? "
-                                   "The app will restart after verification.", parent=parent):
-                install(result)
-        else:
-            if messagebox.askyesno("Update available", f"Version {result.version} is available. "
-                                   "Open its download? Automatic installation requires a packaged app "
-                                   "with a trusted release key.", parent=parent):
-                webbrowser.open(result.url)
+        parent.destroy()
+
+    threading.Thread(target=prepare, daemon=True).start()
+    parent.after(100, finish)
+
+
+def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
+    """Check the release feed once at startup; a newer version must be installed before the app is used.
+
+    Packaged apps with a feed and trusted key only. If the feed cannot be reached the app keeps working,
+    since an offline machine cannot update anyway.
+    """
+    from queue import Empty, Queue
+    from tkinter import Toplevel, messagebox, ttk
+
+    feed, key = saved_feed(), trusted_key()
+    if not (FROZEN and feed and key):
+        then()
+        return
+    replies = Queue()
+
+    def request():
+        try:
+            replies.put(release_candidate(feed, product, public_key=key))
+        except (OSError, ValueError, KeyError, TypeError, ImportError):
+            replies.put(None)
+
+    def ask():
+        try:
+            result = replies.get_nowait()
+        except Empty:
+            parent.after(150, ask)
+            return
+        if not result:
+            then()
+            return
+        if not data_outside_installation(*data_paths()):
+            messagebox.showwarning("Update available", f"Version {result.version} is available, but some of your "
+                                   "data is stored inside the app folder, which an update replaces. Move it to "
+                                   "another folder, then reopen the app to update.", parent=parent)
+            then()
+            return
+        dialog = Toplevel(parent)
+        dialog.title("Update required")
+        dialog.transient(parent)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=22)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=f"TrialFleet {result.version} is available", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, wraplength=420, justify="left", text=(
+            f"You have version {VERSION}. Everyone on a team must use the same version, so this update is "
+            "required. It downloads, checks its signature and restarts the app. Your campaigns, results and "
+            "workers are kept.")).pack(anchor="w", pady=(8, 16))
+        row = ttk.Frame(panel)
+        row.pack(fill="x")
+
+        def update():
+            dialog.destroy()
+            install_update(parent, product, result, on_failure=lambda _problem: parent.destroy())
+
+        ttk.Button(row, text="Update now", style="Primary.TButton", command=update).pack(side="left")
+        ttk.Button(row, text="Quit", command=parent.destroy).pack(side="left", padx=8)
+        dialog.protocol("WM_DELETE_WINDOW", parent.destroy)
+        dialog.grab_set()
+        dialog.focus_set()
 
     threading.Thread(target=request, daemon=True).start()
-    parent.after(100, show)
+    parent.after(150, ask)

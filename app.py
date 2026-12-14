@@ -58,8 +58,8 @@ def desktop(store, args, coordinator, errors):
     from tkinter import filedialog, messagebox, ttk
 
     from desktop_fields import scrollable
+    from desktop_tour import Step, Tour, offer, tour_button, walk_tour
     from desktop_theme import dark_theme, stat_card
-    from desktop_updates import check_updates, data_outside_installation, watch_updates
 
     window = tk.Tk()
     window.title("TrialFleet Coordinator")
@@ -154,17 +154,6 @@ def desktop(store, args, coordinator, errors):
     ttk.Button(options, text="Export best",
                command=lambda: export_result((model["best"] or {}).get("attempt"))).pack(side="right")
 
-    def can_update():
-        trials, _, attempts, _ = store.snapshot()
-        return (store.setting("paused") and
-                not any(row["status"] == "running" for row in attempts) and
-                not any(row["phase"] == "qualify" and row["status"] == "queued" for row in trials) and
-                not (local_process[0] and local_process[0].poll() is None) and
-                data_outside_installation(store.path, store.workers_path, args.policy, args.qualification))
-
-    update = ttk.Button(options, text="Check for updates", command=lambda: check_updates(window, "coordinator", can_update))
-    update.pack(side="right", padx=8)
-    watch_updates(window, "coordinator", update)
     notebooks = ttk.Notebook(outer)
     notebooks.pack(fill="both", expand=True)
 
@@ -240,7 +229,7 @@ def desktop(store, args, coordinator, errors):
             bar.pack(side="right", fill="y")
         return widget
 
-    def cards(parent, items):
+    def card_row(parent, items):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(14, 0))
         row.values = []  # Tk drops a variable's value once Python no longer references it.
@@ -321,7 +310,7 @@ def desktop(store, args, coordinator, errors):
                 mine = score(store.campaign, metrics)
                 items.append(("Rank", f"#{sum(value < mine for value in scores) + 1} of {len(scores)}", False))
             if items:
-                cards(page, items)
+                card_row(page, items)
             heading(page, "Parameters")
             pairs(page, [(name, number(value)) for name, value in sorted(data["params"].items())])
             others = [(name, number(value)) for name, value in sorted(metrics.items()) if name not in objectives]
@@ -395,7 +384,7 @@ def desktop(store, args, coordinator, errors):
             verified = [row for row in rows if row["status"] == "passed" and row["phase"] == "verify"
                         and all(name in row["metrics"] for name in store.campaign["objectives"])]
             top = min(verified, key=lambda row: score(store.campaign, row["metrics"]), default=None)
-            cards(page, [("Attempts", str(len(rows)), False), ("Passed", str(counts["passed"]), True),
+            card_row(page, [("Attempts", str(len(rows)), False), ("Passed", str(counts["passed"]), True),
                          ("Failed", str(counts["failed"]), False),
                          (best_label if primary else "Best combined score", (f"{top['metrics'][primary]:.4g}" if primary in top["metrics"] else
                                        f"{score(store.campaign, top['metrics']):.4g}") if top else "—", False)])
@@ -745,6 +734,80 @@ def desktop(store, args, coordinator, errors):
                 set_status(messages.get_nowait())
         window.after(1800, refresh)
 
+    demo = store.campaign["adapter"] == "mock"
+    name = campaign_label(args.campaign)
+
+    def start_demo():
+        if store.setting("paused"):
+            toggle()
+        start_mock_worker()
+        notebooks.select(history)
+        set_status("Demo started: a local mock worker is running trials. Watch them arrive below.")
+
+    def add_worker_now():
+        notebooks.select(devices)
+        device_dialog()
+
+    tour_steps = [
+        Step(hero=True, next_label="Start the tour", title="Welcome to your TrialFleet dashboard", body=(
+            f"This is the live control room for **{name}**. From here you add computers, start the search, "
+            "watch every trial and collect the best verified result.\n\n"
+            + ("You opened the **demo campaign**, so you can try everything right now without any setup."
+               if demo else "Your real campaign is loaded. Nothing runs until you start dispatch.")
+            + "\n\nUse ← → to move and Esc to leave. Replay any time with **? Take the tour**.")),
+        Step(section="Control", title="Start and pause the search", target=lambda: [state_pill, pause],
+             side="below", body=(
+            "**PAUSED** means no new trials are handed out; **DISPATCHING** means workers receive work.\n\n"
+            "Pausing never kills running trials: they finish and report. It always opens paused, so you can add "
+            "and test workers first.")),
+        Step(section="Overview", title="The numbers that matter", target=lambda: cards, side="below", body=(
+            f"- **{best_label}**: the best verified result so far.\n"
+            "- **Trials passed**: finished trials out of the campaign's budget.\n"
+            "- **Running now**: trials in progress on workers.\n"
+            "- **Workers online**: connected computers out of those you added.")),
+        Step(section="Overview", title="Best verified result", target=lambda: best_box, side="below", body=(
+            "The winning trial, its metrics and the machine that ran it. A result only counts after a second, "
+            "**verification** run reproduces it, so lucky one-offs never win.\n\n"
+            "**Export best** saves the winner with its files. The checkbox also records each improvement in a "
+            "local Git history.")),
+        Step(section="Workers", title="Add the computers that do the work", before=lambda: notebooks.select(devices),
+             target=lambda: device_tools, side="below", body=(
+            "- **Add device** creates a **join code**. Paste it into the TrialFleet Worker app on that computer.\n"
+            + ("- **Start local mock worker** runs a demo worker on this computer, no setup needed.\n" if demo else "")
+            + ("- **Test worker** runs a known case first, so broken setups never pollute results.\n"
+               if has_qualification else "")
+            + "- **View device** (or double-click a row) shows its hardware, history and best trial.\n"
+            "- **Reconnect** skips a worker's retry wait; **Remove device** revokes its code.")),
+        Step(section="Workers", title="Your fleet at a glance", before=lambda: notebooks.select(devices),
+             target=lambda: device_view, side="above", body=(
+            "Every enrolled computer with its state (Online, Offline, Busy), free CPU, memory, disk and GPU, "
+            "and how many trials it runs at once. Workers that run out of memory automatically lower their slots.")),
+        Step(section="Trials", title="Every trial, live", before=lambda: notebooks.select(history),
+             target=lambda: history_view, side="above", body=(
+            "Each row is one attempt: its trial number, **phase** (worker test, screen, or verify), the device, "
+            "status and objective values.\n\n"
+            "Double-click a row for its parameters, metrics, timeline and full log. **Export history CSV** gives "
+            "you everything for a spreadsheet.")),
+        Step(section="Results", title="Trade-offs between goals", before=lambda: notebooks.select(pareto),
+             target=lambda: pareto_view, side="above", body=(
+            "With several objectives there's rarely one winner. This tab lists the trials that **no other trial "
+            "beats on every objective at once**, so you can pick the balance you prefer.")),
+        Step(title="How a run flows", before=lambda: notebooks.select(history), body=(
+            "- **1. Add workers** with join codes and start them.\n"
+            + ("- **2. Test each worker** so only trusted machines get real work.\n" if has_qualification else "")
+            + "- **Start dispatch.** The coordinator proposes settings with a smart search (TPE) and hands them out.\n"
+            "- Workers run each trial and stream back metrics and logs.\n"
+            "- Promising trials are **verified** on a second run; the best verified one becomes the winner.\n"
+            "- Close any time: reopen the same campaign and database to **resume** exactly where you were.")),
+        Step(title="You're ready" if not demo else "Try it now", action=(
+            ("Start the demo", start_demo) if demo else ("Add a worker", add_worker_now)), next_label="Close",
+            body=("Click **Start the demo** to start a local mock worker and dispatch. Trials appear in a few "
+                  "seconds and the best score improves as the search learns." if demo else
+                  "Click **Add a worker** to create your first join code. Then test the worker and start dispatch.")),
+    ]
+    dashboard_tour = Tour(window, tour_steps, "coordinator-dashboard")
+    tour_button(bar, lambda: dashboard_tour.start()).pack(side="right", padx=(0, 12))
+    offer(window, dashboard_tour, smoke=args.gui_smoke)
     refresh_state()
     refresh()
     if args.gui_smoke:
@@ -778,6 +841,7 @@ def desktop(store, args, coordinator, errors):
         assert control.cget("text") == "Hide command-line setup"
         control.invoke()
         assert control.cget("text") == "Command-line setup"
+        walk_tour(dashboard_tour)
         hold = float(os.environ.get("TRIALFLEET_SMOKE_HOLD", "0"))
         window.after(int(hold * 1000) or 350, window.destroy)
     window.mainloop()

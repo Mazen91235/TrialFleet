@@ -101,10 +101,14 @@ def download_package(update, archive, open_url):
 
 def stage_package(update, app, installation, open_url, windows):
     root = native_name(app)
-    if installation.name != root:
-        raise ValueError(f"Extract the complete {root} folder before using in-app installation")
+    # Any folder name works ("trialfleet-worker", or "trialfleet-worker-0.3.0-windows-x64" from Extract All);
+    # it only has to hold the complete app.
+    if not (installation / (root + (".exe" if windows else ""))).is_file() or not (installation / "_internal").is_dir():
+        raise ValueError(f"The app folder {installation} is incomplete. Extract the whole {root} archive again, "
+                         "then reopen the app.")
     stage = Path(tempfile.mkdtemp(prefix=f".{root}-update-", dir=installation.parent))
     try:
+        (stage / "target").write_text(installation.name, encoding="utf-8")
         archive = stage / "package"
         download_package(update, archive, open_url)
         extract_update(archive, stage / "incoming", root, windows)
@@ -159,7 +163,10 @@ def launch_installed(executable, ready=None):
 
 def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
     name = native_name(app)
-    current = stage.parent / name
+    target = (stage / "target").read_text(encoding="utf-8").strip() if (stage / "target").is_file() else name
+    if not target or Path(target).name != target or target.startswith("."):
+        raise ValueError("Invalid installation folder name")
+    current = stage.parent / target
     incoming = stage / "incoming" / name
     previous = stage / "previous"
     executable = current / executable_name(name)
