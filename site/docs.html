@@ -89,7 +89,7 @@ if __name__ == "__main__":
       <h2>3 · Register the command on each worker</h2>
 <pre><code>{"adapter": "my-project",
  "argv": ["/path/to/python", "/path/to/evaluator.py"]}</code></pre>
-      <p>Save this as <code>worker.json</code> and choose it under <b>Custom evaluator JSON</b> in the Worker app. Or, from a terminal:</p>
+      <p>Save this as <code>worker.json</code>. In the Worker app choose the <b>Custom</b> workload and select it as the <b>Evaluator JSON</b>. Or, from a terminal (the coordinator's <b>Add device → Command-line setup</b> shows the address and credential):</p>
 <pre><code>python worker.py --endpoint https://coordinator:8765 --credential-file device.token \
   --gpus 0,1 --slots 2 --adapter-name my-project \
   --adapter-command /path/to/python /path/to/evaluator.py</code></pre>
@@ -99,7 +99,7 @@ if __name__ == "__main__":
       <p>A worker test is a fixed setting and the result it must reproduce, which catches broken drivers or toolchains before real work starts. Checks can be exact (<code>equals</code>) or bounded (<code>min</code>/<code>max</code>).</p>
 
       <h2>5 · Run it</h2>
-      <p>Open the campaign in the Coordinator, then use <b>Add device</b> to create a credential for each machine. Give each person their credential file privately. The dashboard shows live trials, devices, GPU use and the Pareto trade-offs. <b>Export best</b> packs the verified winner with its artifacts.</p>
+      <p>Open the campaign in the Coordinator. Tick <b>Let workers on other computers connect</b> if any worker is on another machine. For each worker computer, click <b>Devices → Add device → Create join code</b>, send the code privately, and paste it into the Worker app's <b>Join code</b> field before clicking <b>Start worker</b>. HTTPS is set up automatically. The dashboard shows live trials, devices, GPU use and the Pareto trade-offs. <b>Export best</b> packs the verified winner with its artifacts.</p>
     </div>
   </main>
   <footer>

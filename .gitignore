@@ -15,3 +15,6 @@ worker-state/
 verified-*/
 public/
 .vercel/
+# Downloaded or extracted desktop packages
+trialfleet-*-windows-x64*
+trialfleet-*-linux-x64*

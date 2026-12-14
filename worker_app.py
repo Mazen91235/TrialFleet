@@ -12,7 +12,8 @@ import uuid
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from desktop_fields import add_field, launch_window
+from desktop_fields import add_field, launch_window, scrollable
+from join import read_code, save_code
 from desktop_runtime import FROZEN, ROOT, hidden_window, state_home, worker_command
 from desktop_theme import dark_theme
 from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
@@ -181,35 +182,100 @@ def main():
     settings = home / "worker-settings.json"
     saved = safe_read(settings)
     window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.")
-    window.geometry("1020x840")
+    window.geometry(f"1020x{min(840, window.winfo_screenheight() - 90)}")
     notebook = ttk.Notebook(outer)
     notebook.pack(fill="both", expand=True)
     setup = ttk.Frame(notebook, padding=12)
     monitor = ttk.Frame(notebook, padding=12)
     notebook.add(setup, text="Connection")
     notebook.add(monitor, text="Monitor")
-    setup.columnconfigure(1, weight=1)
     defaults = {"endpoint": "http://127.0.0.1:8765", "credential": "", "ca": "", "state": "",
                 "mode": "Mock", "slots": "1", "threads": "4", "repo": "", "distro": "Ubuntu", "evaluator": ""}
     variables = {key: tk.StringVar(value=saved.get(key, value)) for key, value in defaults.items()}
+    join_code = tk.StringVar()
+    joined = tk.StringVar()
     modes = ["Mock", "PPA (WSL2)" if os.name == "nt" else "PPA", "Custom"]
-    ttk.Label(setup, text="Evaluator").grid(row=0, column=0, sticky="w", pady=5)
-    ttk.Combobox(setup, values=modes, textvariable=variables["mode"], state="readonly").grid(
-        row=0, column=1, sticky="ew", pady=5)
-    options = [("endpoint", "Coordinator endpoint", None), ("credential", "Device credential file", "open"),
-               ("ca", "Private CA (optional)", "open"), ("repo", "Accelerator checkout (PPA)", "folder"),
-               ("state", "Worker state folder (optional)", "folder"), ("slots", "Slots", None),
-               ("threads", "Threads per trial", None), ("evaluator", "Custom evaluator JSON", "open")]
-    if os.name == "nt":
-        options.append(("distro", "WSL distribution (PPA)", None))
-    for index, (key, label, mode) in enumerate(options, 1):
-        add_field(setup, index, label, variables[key], mode)
+    page = scrollable(setup, padding=(4, 4, 12, 4))
+    page.columnconfigure(1, weight=1)
+    page.columnconfigure(0, minsize=210)
+
+    def section(row, text):
+        ttk.Label(page, text=text.upper(), style="Eyebrow.TLabel").grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(14 if row else 0, 4))
+
+    def describe_connection():
+        credential = Path(variables["credential"].get()).expanduser() if variables["credential"].get() else None
+        if credential and credential.is_file():
+            device = credential.read_text(encoding="utf-8").strip().partition(".")[0]
+            joined.set(f"Connected to {variables['endpoint'].get()} as worker {device[:12]}. "
+                       "Paste a new code only to switch coordinators.")
+        else:
+            joined.set("Paste the join code from the coordinator's Add device window.")
+
+    section(0, "1  Join a coordinator")
+    ttk.Label(page, text="Join code").grid(row=1, column=0, sticky="w", padx=(0, 14), pady=5)
+    ttk.Entry(page, textvariable=join_code, show="•").grid(row=1, column=1, sticky="ew", pady=5)
+
+    def paste():
+        try:
+            join_code.set(window.clipboard_get().strip())
+        except tk.TclError:
+            status.set("The clipboard is empty. Copy the join code on the coordinator first.")
+
+    ttk.Button(page, text="Paste", command=paste).grid(row=1, column=2, padx=(8, 0))
+    ttk.Label(page, textvariable=joined, style="Muted.TLabel", wraplength=640).grid(
+        row=2, column=1, columnspan=2, sticky="w")
+
+    section(3, "2  What this computer runs")
+    ttk.Label(page, text="Workload").grid(row=4, column=0, sticky="w", pady=5)
+    picker = ttk.Combobox(page, values=modes, textvariable=variables["mode"], state="readonly")
+    picker.grid(row=4, column=1, sticky="ew", pady=5)
+    add_field(page, 5, "Trials at the same time", variables["slots"])
+    add_field(page, 6, "CPU threads per trial", variables["threads"])
+    mode_rows = ttk.Frame(page)
+    mode_rows.grid(row=7, column=0, columnspan=3, sticky="ew")
+    mode_rows.columnconfigure(1, weight=1)
+    mode_rows.columnconfigure(0, minsize=210)
     bridge = tk.BooleanVar(value=saved.get("bridge", False))
-    next_row = len(options) + 1
-    if os.name == "nt":
-        ttk.Checkbutton(setup, variable=bridge, text="Use Windows loopback bridge for a local WSL worker").grid(
-            row=next_row, column=1, sticky="w", pady=6)
-        next_row += 1
+
+    def show_mode(_event=None):
+        for child in mode_rows.winfo_children():
+            child.destroy()
+        mode = variables["mode"].get()
+        if mode == "Custom":
+            add_field(mode_rows, 0, "Evaluator JSON", variables["evaluator"], "open")
+        elif mode.startswith("PPA"):
+            add_field(mode_rows, 0, "Accelerator checkout", variables["repo"], "folder")
+            if os.name == "nt":
+                add_field(mode_rows, 1, "WSL distribution", variables["distro"])
+                ttk.Checkbutton(mode_rows, variable=bridge,
+                                text="Coordinator runs on this same Windows computer").grid(
+                    row=2, column=1, sticky="w", pady=6)
+        else:
+            ttk.Label(mode_rows, text="A built-in demo workload, useful for trying TrialFleet out.",
+                      style="Muted.TLabel").grid(row=0, column=1, sticky="w", pady=4)
+
+    picker.bind("<<ComboboxSelected>>", show_mode)
+    show_mode()
+
+    advanced = ttk.Frame(page)
+    advanced.columnconfigure(1, weight=1)
+    advanced.columnconfigure(0, minsize=210)
+    for index, (key, label, kind) in enumerate((
+            ("endpoint", "Coordinator address", None), ("credential", "Credential file", "open"),
+            ("ca", "Coordinator certificate", "open"), ("state", "Worker data folder", "folder"))):
+        add_field(advanced, index, label, variables[key], kind)
+
+    def toggle_advanced():
+        if advanced.winfo_manager():
+            advanced.grid_remove()
+            more.configure(text="Show advanced settings")
+        else:
+            advanced.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            more.configure(text="Hide advanced settings")
+
+    more = ttk.Button(page, text="Show advanced settings", command=toggle_advanced)
+    more.grid(row=8, column=0, columnspan=2, sticky="w", pady=(16, 0))
 
     def view_credential():
         try:
@@ -230,9 +296,10 @@ def main():
                         command=lambda: entry.configure(show="" if reveal.get() else "*")).pack(anchor="w", pady=8)
         dialog.credential = value
 
-    ttk.Button(setup, text="View credential", command=view_credential).grid(row=next_row, column=1, sticky="w", pady=7)
-    ttk.Button(setup, text="Trusted update key", command=lambda: configure_key(window)).grid(
-        row=next_row + 1, column=1, sticky="w", pady=7)
+    tools = ttk.Frame(advanced)
+    tools.grid(row=4, column=1, sticky="w", pady=7)
+    ttk.Button(tools, text="View credential", command=view_credential).pack(side="left")
+    ttk.Button(tools, text="Trusted update key", command=lambda: configure_key(window)).pack(side="left", padx=8)
     _, make_text, *_ = dark_theme(window)
     health = tk.StringVar(value="No worker sample yet")
     best = tk.StringVar(value="No verified optimization results yet")
@@ -254,9 +321,10 @@ def main():
     log.pack(side="left", fill="both", expand=True)
     log.configure(state="disabled")
     status = tk.StringVar(value="Stopped")
-    ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850).pack(anchor="w", pady=(8, 0))
     buttons = ttk.Frame(outer)
-    buttons.pack(fill="x", pady=(10, 0))
+    buttons.pack(side="bottom", fill="x", pady=(10, 0), before=notebook)
+    ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850).pack(
+        side="bottom", anchor="w", pady=(8, 0), before=buttons)
     replies = queue.Queue()
     running = None
     starting = False
@@ -265,6 +333,21 @@ def main():
     def start():
         nonlocal starting
         if starting or (running and running[0].poll() is None):
+            return
+        if join_code.get().strip():
+            try:
+                record = read_code(join_code.get())
+                credential, ca = save_code(record, home / "connection")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Join code", str(exc), parent=window)
+                return
+            variables["endpoint"].set(record["endpoint"])
+            variables["credential"].set(str(credential))
+            variables["ca"].set(str(ca) if ca else "")
+            join_code.set("")
+            describe_connection()
+        if not variables["credential"].get().strip():
+            messagebox.showinfo("Join code", "Paste the join code from the coordinator first.", parent=window)
             return
         values = {key: value.get().strip() for key, value in variables.items()}
         values["bridge"] = bridge.get()
@@ -384,6 +467,7 @@ def main():
         else:
             window.after(1200, refresh)
 
+    describe_connection()
     window.protocol("WM_DELETE_WINDOW", close)
     if "--gui-smoke" in sys.argv:
         assert len(notebook.tabs()) == 2

@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 
 import app
 from desktop_fields import add_field, launch_window
+from join import ensure_certificate
 from desktop_runtime import ROOT, state_home
 from desktop_updates import VERSION, check_updates, configure_feed, configure_key, data_outside_installation, watch_updates
 from runtime_config import DEFAULT_TIMING, validate_timing
@@ -51,6 +52,11 @@ def main():
         ("qualification", "Worker test JSON (optional)", "open"),
     )):
         add_field(fields, index, title, variables[key], kind)
+    remote = tk.BooleanVar(value=saved.get("remote", False))
+    ttk.Checkbutton(fields, variable=remote, text="Let workers on other computers connect").grid(
+        row=5, column=1, sticky="w", pady=(10, 0))
+    ttk.Label(fields, text="Sets up secure HTTPS automatically. Leave it off if every worker runs on this computer.",
+              style="Muted.TLabel", wraplength=560).grid(row=6, column=1, sticky="w")
     timing_values = {key: tk.StringVar(value=", ".join(map(str, value)) if isinstance(value, list) else str(value))
                      for key, value in timing.items()}
     for index, (key, title, kind) in enumerate((
@@ -88,8 +94,14 @@ def main():
                     "Run local Python policy", "This Python file will run with your account's access. "
                     "Continue with this file?", parent=window):
                 return
-            write(settings, values)
+            write(settings, values | {"remote": remote.get()})
             write(connection_settings, updated_timing)
+            if remote.get():
+                if not values["cert"]:
+                    cert, key = ensure_certificate(home / "tls")
+                    values.update(cert=str(cert), key=str(key))
+                if values["bind"] in ("127.0.0.1", "localhost", "::1"):
+                    values["bind"] = "0.0.0.0"
         except (OSError, ValueError, KeyError) as exc:
             messagebox.showerror("Open campaign", str(exc), parent=window)
             return
@@ -97,7 +109,7 @@ def main():
         window.destroy()
 
     actions = ttk.Frame(outer)
-    actions.pack(fill="x", pady=16)
+    actions.pack(side="bottom", fill="x", pady=16, before=tabs)
     ttk.Button(actions, text="Open campaign", style="Primary.TButton", command=start).pack(side="left")
     update = ttk.Button(actions, text="Check for updates",
                         command=lambda: check_updates(window, "coordinator", lambda: data_outside_installation(
@@ -107,7 +119,7 @@ def main():
     ttk.Button(actions, text="Release feed", command=lambda: configure_feed(window)).pack(side="left")
     ttk.Label(actions, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
     if smoke:
-        assert len(fields.grid_slaves()) >= 15 and len(tuning.grid_slaves()) >= 16
+        assert len(fields.grid_slaves()) >= 17 and len(tuning.grid_slaves()) >= 16
         window.after(300, window.destroy)
     mark_ready()
     window.mainloop()

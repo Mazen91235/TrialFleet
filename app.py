@@ -19,23 +19,15 @@ from protocol import server
 from desktop_runtime import hidden_window, worker_command
 from records import export, journal
 from runtime_config import validate_timing
+from join import make_code, self_signed_pem, worker_endpoint
 from search import fingerprint, frontier, load_campaign, score, vector
 from store import Store
 from worker import locked
 
 ROOT = Path(__file__).resolve().parent
 
-SETUP = """Linux
-Copy this Agent folder to the worker. Install Python 3.12, and optionally psutil for process CPU, RSS and I/O. For PPA, use the accelerator's pinned LibreLane 3.0.14, Icarus 12 and Ciel sky130A. Set AGENT_PPA_REPO to the accelerator clone and AGENT_PDK_ROOT to the pinned Ciel version directory. Run the PPA preflight from README.md before enrollment.
-
-Windows / WSL2
-Run PPA workers from the Linux shell in WSL2. Keep the worker state and accelerator clone on its Linux filesystem. Native Windows can run the desktop and mock worker. For a desktop on this same Windows machine with WSL in NAT mode, append --windows-python /mnt/c/Python312/python.exe to the worker command below. Adjust the path if Windows Python is installed elsewhere. With mirrored networking, try localhost directly first.
-
-GitHub Codespaces
-Use a private Codespace with the same pinned Linux tools and a persistent /workspaces path. For HTTPS, pass the coordinator address and CA if needed. For SSH, run the tunnel command from README.md on the coordinator and then use the loopback worker command in the Codespace. Codespaces enforce idle and runtime limits.
-
-Connection and credentials
-Local or SSH-tunneled workers use http://127.0.0.1:8765. Workers connecting directly across machines use HTTPS. Save the displayed credential on the worker as device.token and restrict access to its owner. Use a separate credential for every worker. The enrolled device appears online after its first successful poll."""
+SETUP = """Command-line workers (Linux, WSL2, servers, Codespaces)
+Copy this repository to the machine and install Python 3.12+ and the project's tools. Save the credential below in a file named device.token that only you can read, then run the command below. For PPA, follow docs/vlsi-ppa.md first. For a coordinator that is not reachable directly, open an SSH tunnel and use http://127.0.0.1 as the address."""
 
 
 def campaign_label(path):
@@ -65,6 +57,7 @@ def desktop(store, args, coordinator, errors):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    from desktop_fields import scrollable
     from desktop_theme import dark_theme, stat_card
     from desktop_updates import check_updates, data_outside_installation, watch_updates
 
@@ -213,121 +206,348 @@ def desktop(store, args, coordinator, errors):
     ttk.Label(outer, textvariable=status, wraplength=1100, padding=(0, 8),
               style="Muted.TLabel").pack(anchor="w")
 
-    def detail(title, content):
+    def when(stamp):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)) if stamp else "—"
+
+    def duration(start, end):
+        if not start:
+            return "—"
+        seconds = int((end or time.time()) - start)
+        return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m {seconds % 60:02d}s"
+
+    def number(value):
+        return f"{value:.6g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+    def heading(parent, text):
+        ttk.Label(parent, text=text.upper(), style="Eyebrow.TLabel").pack(anchor="w", pady=(16, 6))
+
+    def pairs(parent, rows, height=None):
+        """A two-column name/value table sized to its rows."""
+        holder = ttk.Frame(parent)
+        holder.pack(fill="x")
+        widget = ttk.Treeview(holder, columns=("Name", "Value"), show="headings", selectmode="browse",
+                              height=height or max(1, min(len(rows), 12)))
+        widget.heading("Name", text="Name")
+        widget.heading("Value", text="Value")
+        widget.column("Name", width=240, stretch=False)
+        widget.column("Value", width=520)
+        for name, value in rows:
+            widget.insert("", "end", values=(name, value))
+        widget.pack(side="left", fill="x", expand=True)
+        if len(rows) > 12:
+            bar = ttk.Scrollbar(holder, command=widget.yview)
+            widget.configure(yscrollcommand=bar.set)
+            bar.pack(side="right", fill="y")
+        return widget
+
+    def cards(parent, items):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(14, 0))
+        row.values = []  # Tk drops a variable's value once Python no longer references it.
+        for column, (label, value, accent) in enumerate(items):
+            row.columnconfigure(column, weight=1, uniform="cards")
+            row.values.append(tk.StringVar(master=row, value=value))
+            stat_card(row, label, row.values[-1], accent=accent).grid(
+                row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 10, 0))
+
+    def detail_window(title, size="980x720"):
         dialog = tk.Toplevel(window, bg=navy)
         dialog.title(title)
-        dialog.geometry("920x620")
-        holder = ttk.Frame(dialog, padding=12)
+        width, height = (int(part) for part in size.split("x"))
+        dialog.geometry(f"{width}x{min(height, window.winfo_screenheight() - 90)}")
+        dialog.minsize(640, 420)
+        holder = ttk.Frame(dialog, padding=(18, 14))
         holder.pack(fill="both", expand=True)
-        box = text_widget(holder, wrap="word", font=("Consolas", 10), padx=10, pady=8)
-        scroll = ttk.Scrollbar(holder, command=box.yview)
-        box.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        box.pack(side="left", fill="both", expand=True)
-        latest = [None]
+        return dialog, holder
+
+    def selected(widget):
+        return next(iter(widget.selection()), None)
+
+    def status_text(status):
+        return {"passed": "✓ Passed", "failed": "✕ Failed", "running": "● Running", "expired": "Expired",
+                "cancelled": "Cancelled"}.get(status, status.title())
+
+    def show_attempt(widget=history_view, lease=None):
+        lease = lease or selected(widget)
+        if not lease:
+            return
+        dialog, holder = detail_window("Attempt " + lease[:12])
+        header = ttk.Frame(holder)
+        header.pack(fill="x")
+        title = tk.StringVar(master=dialog)
+        subtitle = tk.StringVar(master=dialog)
+        ttk.Label(header, textvariable=title, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(header, textvariable=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
+        tabs_box = ttk.Notebook(holder)
+        tabs_box.pack(fill="both", expand=True, pady=(12, 0))
+        overview_tab = ttk.Frame(tabs_box)
+        log_tab = ttk.Frame(tabs_box, padding=8)
+        tabs_box.add(overview_tab, text="Overview")
+        tabs_box.add(log_tab, text="Log")
+        page = scrollable(overview_tab, padding=(6, 0, 14, 10))
+        log_box = text_widget(log_tab, wrap="none", font=("Consolas", 10), padx=10, pady=8)
+        log_scroll = ttk.Scrollbar(log_tab, command=log_box.yview)
+        log_box.configure(yscrollcommand=log_scroll.set)
+        log_scroll.pack(side="right", fill="y")
+        log_box.pack(side="left", fill="both", expand=True)
+        actions = ttk.Frame(holder)
+        actions.pack(fill="x", pady=(10, 0))
+        latest = {}
+
+        def copy_params():
+            window.clipboard_clear()
+            window.clipboard_append(json.dumps(latest["data"]["params"], indent=2, sort_keys=True))
+            set_status("Copied the trial's parameters as JSON.")
+
+        ttk.Button(actions, text="Copy parameters", command=copy_params).pack(side="left")
+
+        def render(data, events):
+            for child in page.winfo_children():
+                child.destroy()
+            device = model["devices"].get(data["device"], {}).get("name", data["device"][:12])
+            phase = "Worker test" if data["phase"] == "qualify" else data["phase"].title()
+            title.set(f"Trial {data['trial']}  ·  {phase}  ·  {status_text(data['status'])}")
+            subtitle.set(f"On {device}  ·  started {when(data['started'])}  ·  "
+                         f"took {duration(data['started'], data['ended'])}  ·  attempt {lease[:12]}")
+            metrics = data["metrics"]
+            objectives = store.campaign["objectives"]
+            items = [(name.replace("_", " "), number(metrics[name]), index == 0)
+                     for index, name in enumerate(objectives) if name in metrics][:3]
+            if data["status"] == "passed" and data["phase"] == "verify" and all(name in metrics for name in objectives):
+                scores = sorted(score(store.campaign, model["trials"][row["trial"]]["metrics"])
+                                for row in model["attempts"].values()
+                                if row["status"] == "passed" and model["trials"][row["trial"]]["phase"] == "verify"
+                                and all(name in model["trials"][row["trial"]]["metrics"] for name in objectives))
+                mine = score(store.campaign, metrics)
+                items.append(("Rank", f"#{sum(value < mine for value in scores) + 1} of {len(scores)}", False))
+            if items:
+                cards(page, items)
+            heading(page, "Parameters")
+            pairs(page, [(name, number(value)) for name, value in sorted(data["params"].items())])
+            others = [(name, number(value)) for name, value in sorted(metrics.items()) if name not in objectives]
+            if others:
+                heading(page, "Other metrics")
+                pairs(page, others)
+            result = data.get("result") or {}
+            problem = result.get("error") or result.get("message") or result.get("reason")
+            if problem:
+                heading(page, "What went wrong")
+                ttk.Label(page, text=str(problem), wraplength=860, foreground="#f87171").pack(anchor="w")
+            facts = [("Threads", data.get("threads")), ("Slots", data.get("slots")),
+                     ("Log size", f"{data.get('log_bytes', 0) / 1024:.1f} KiB"),
+                     ("Artifact", f"{data.get('artifact_bytes', 0) / 1024:.1f} KiB" if data.get("artifact_sha") else "None"),
+                     ("Artifact SHA-256", data.get("artifact_sha") or "—")]
+            heading(page, "Run details")
+            pairs(page, [(name, number(value)) for name, value in facts])
+            if events:
+                heading(page, "Timeline")
+                pairs(page, [(when(event["at"]), event["message"]) for event in events])
 
         def draw():
             if not dialog.winfo_exists():
                 return
-            output = content()
-            if output != latest[0]:
-                position = box.yview()
-                box.configure(state="normal")
-                box.delete("1.0", "end")
-                box.insert("end", output)
-                box.configure(state="disabled")
-                if position:
-                    box.yview_moveto(position[0])
-                latest[0] = output
+            try:
+                data = store.outcome(lease)
+                events = store.attempt_events(lease)
+            except ValueError as exc:
+                title.set(str(exc))
+                return
+            key = json.dumps([data, events], sort_keys=True, default=str)
+            if key != latest.get("key"):
+                latest.update(key=key, data=data)
+                render(data, events)
+            stream = io.BytesIO()
+            store.evidence(lease, "log", stream, tail_bytes=28000)
+            text = stream.getvalue().decode("utf-8", errors="replace") or "No log yet."
+            if text != log_box.get("1.0", "end-1c"):
+                position = log_box.yview()
+                log_box.configure(state="normal")
+                log_box.delete("1.0", "end")
+                log_box.insert("end", text)
+                log_box.configure(state="disabled")
+                log_box.yview_moveto(1 if position[1] >= .98 else position[0])
             dialog.after(2200, draw)
 
         draw()
         return dialog
 
-    def selected(widget):
-        return next(iter(widget.selection()), None)
-
-    def show_attempt(widget=history_view):
-        lease = selected(widget)
-        if not lease:
-            return
-
-        def content():
-            data = store.outcome(lease)
-            stream = io.BytesIO()
-            store.evidence(lease, "log", stream, tail_bytes=28000)
-            events = store.attempt_events(lease)
-            return json.dumps(dict(data, events=events), indent=2) + "\n\nRecent log\n\n" + stream.getvalue().decode(
-                "utf-8", errors="replace")
-
-        detail("Attempt " + lease[:12], content)
-
     def show_device():
         device = selected(device_view)
         if not device:
             return
+        dialog, holder = detail_window("Device details", "1040x760")
+        title = tk.StringVar(master=dialog)
+        subtitle = tk.StringVar(master=dialog)
+        ttk.Label(holder, textvariable=title, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(holder, textvariable=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
+        page = scrollable(holder, padding=(0, 0, 14, 10))
+        latest = {}
 
-        def content():
-            machine = model["devices"].get(device, {})
-            rows = [store.outcome(lease) for lease, row in model["attempts"].items()
-                    if row["device"] == device]
-            verified = [row for row in rows if row["status"] == "passed" and row["phase"] == "verify"]
+        def render(machine, rows):
+            for child in page.winfo_children():
+                child.destroy()
+            seen = machine.get("seen")
+            online = bool(machine.get("enabled") and seen and time.time() - seen < store.offline_seconds)
+            title.set(f"{machine.get('name', device[:12])}  ·  {'● Online' if online else '○ Offline'}")
+            subtitle.set(f"Worker {device[:12]}  ·  last seen {when(seen)}  ·  "
+                         f"{machine.get('slots', '—')} trial slot(s)")
+            counts = Counter(row["status"] for row in rows)
+            verified = [row for row in rows if row["status"] == "passed" and row["phase"] == "verify"
+                        and all(name in row["metrics"] for name in store.campaign["objectives"])]
             top = min(verified, key=lambda row: score(store.campaign, row["metrics"]), default=None)
-            return json.dumps({"device": machine, "best_verified": top, "attempt_history": rows}, indent=2)
+            cards(page, [("Attempts", str(len(rows)), False), ("Passed", str(counts["passed"]), True),
+                         ("Failed", str(counts["failed"]), False),
+                         (best_label if primary else "Best combined score", (f"{top['metrics'][primary]:.4g}" if primary in top["metrics"] else
+                                       f"{score(store.campaign, top['metrics']):.4g}") if top else "—", False)])
+            health = machine.get("health") or {}
+            heading(page, "Hardware right now")
 
-        detail("Device details", content)
+            def gib(key):
+                value = health.get(key)
+                return f"{value / 1024:.1f} GiB" if value is not None else "—"
+
+            gpus = ", ".join(f"{gpu.get('name', 'GPU')} ({gpu.get('used_mb', '?')}/{gpu.get('total_mb', '?')} MiB)"
+                             for gpu in health.get("gpus", [])) or "None detected"
+            cpu = health.get("cpu_pct")
+            pairs(page, [("CPU", f"{cpu:.0f}% of {health.get('cpus', '?')} cores" if cpu is not None else "—"),
+                         ("Memory free", f"{gib('memory_free_mb')} of {gib('memory_total_mb')}"),
+                         ("Disk free", f"{gib('disk_free_mb')} of {gib('disk_total_mb')}"), ("GPUs", gpus),
+                         ("Workloads", ", ".join(health.get("adapters", [])) or "—")])
+            if machine.get("qualification"):
+                check = machine["qualification"]
+                heading(page, "Worker test")
+                pairs(page, [("Status", status_text(check["status"])),
+                             ("Trial", number(check.get("trial") or "—"))])
+            if top:
+                heading(page, f"Best verified trial on this machine  (trial {top['trial']})")
+                pairs(page, [(name, number(top["metrics"][name])) for name in store.campaign["objectives"]] +
+                      [(name, number(value)) for name, value in sorted(top["params"].items())])
+            heading(page, "Attempts  (double-click to open)")
+            holder_table = ttk.Frame(page)
+            holder_table.pack(fill="x")
+            columns = (("Trial", 70), ("Phase", 110), ("Status", 110), ("Started", 170), ("Took", 90), ("Objectives", 330))
+            attempts_table = ttk.Treeview(holder_table, columns=[name for name, _ in columns], show="headings",
+                                          height=max(3, min(len(rows), 12)), selectmode="browse")
+            for name, width in columns:
+                attempts_table.heading(name, text=name)
+                attempts_table.column(name, width=width, minwidth=60)
+            for row in rows:
+                objectives = ", ".join(f"{name} {number(row['metrics'][name])}" for name in store.campaign["objectives"]
+                                       if name in row["metrics"])
+                attempts_table.insert("", "end", iid=row["id"], values=(
+                    row["trial"], "Worker test" if row["phase"] == "qualify" else row["phase"],
+                    status_text(row["status"]), when(row["started"]), duration(row["started"], row["ended"]),
+                    objectives))
+            attempts_table.pack(side="left", fill="x", expand=True)
+            bar = ttk.Scrollbar(holder_table, command=attempts_table.yview)
+            attempts_table.configure(yscrollcommand=bar.set)
+            bar.pack(side="right", fill="y")
+            attempts_table.bind("<Double-1>", lambda _event: show_attempt(lease=selected(attempts_table)))
+
+        def draw():
+            if not dialog.winfo_exists():
+                return
+            machine = model["devices"].get(device, {})
+            rows = sorted((store.outcome(lease) for lease, row in model["attempts"].items()
+                           if row["device"] == device), key=lambda row: row["started"], reverse=True)
+            seen = machine.get("seen")
+            key = json.dumps([machine, rows, bool(seen and time.time() - seen < store.offline_seconds)],
+                             sort_keys=True, default=str)
+            if key != latest.get("key"):
+                latest["key"] = key
+                render(machine, rows)
+            dialog.after(4000, draw)
+
+        draw()
+        return dialog
 
     def device_dialog():
         dialog = tk.Toplevel(window, bg=navy)
-        dialog.title("Add device")
-        dialog.geometry("690x270")
-        panel = ttk.Frame(dialog, padding=16)
+        dialog.title("Add a worker")
+        dialog.geometry("720x560")
+        dialog.minsize(560, 420)
+        panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill="both", expand=True)
+        remote = bool(args.cert)
+        ttk.Label(panel, text="Add a worker in 3 steps", style="Title.TLabel").pack(anchor="w")
+        steps = ("1.  Install TrialFleet Worker on the computer that will run trials.\n"
+                 "2.  Name that computer below and click Create join code.\n"
+                 "3.  In the Worker app, paste the code into Join code and click Start worker.")
+        ttk.Label(panel, text=steps, justify="left").pack(anchor="w", pady=(8, 10))
+        if not remote:
+            ttk.Label(panel, wraplength=660, style="Muted.TLabel", text=(
+                "This coordinator only accepts workers on this computer. For other computers, close it, tick "
+                "\"Let workers on other computers connect\" in the launcher and open the campaign again.")
+                ).pack(anchor="w", pady=(0, 8))
+        form = ttk.Frame(panel)
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
         name = tk.StringVar()
-        ttk.Label(panel, text="Device name").pack(anchor="w")
-        entry = ttk.Entry(panel, textvariable=name)
-        entry.pack(fill="x", pady=(4, 8))
+        address = tk.StringVar(value=worker_endpoint(args.bind, args.port, args.cert))
+        ttk.Label(form, text="Worker name").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+        entry = ttk.Entry(form, textvariable=name)
+        entry.grid(row=0, column=1, sticky="ew", pady=4)
         entry.focus_set()
-        output = text_widget(panel, height=4, wrap="word", font=("Consolas", 10), padx=6, pady=6)
-        output.configure(state="disabled")
+        ttk.Label(form, text="Coordinator address").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
+        ttk.Entry(form, textvariable=address).grid(row=1, column=1, sticky="ew", pady=4)
+        result = ttk.Frame(panel)
+        output = text_widget(result, height=4, wrap="char", font=("Consolas", 9), padx=6, pady=6)
+        output.pack(fill="x")
+        copy_row = ttk.Frame(result)
+        copy_row.pack(fill="x", pady=(6, 0))
+        note = ttk.Label(result, wraplength=660, style="Muted.TLabel", text=(
+            "The code is this worker's password: send it privately and use a new code for every computer. "
+            "If Windows asks whether to allow the coordinator on your network, choose Allow."))
+        note.pack(anchor="w", pady=(6, 0))
+        secret = {}
+
+        def copy(text):
+            window.clipboard_clear()
+            window.clipboard_append(text)
+            set_status("Copied. Paste it into the Worker app.")
 
         def add():
             if not name.get().strip():
+                messagebox.showinfo("Add a worker", "Enter a name for the worker computer.", parent=dialog)
                 return
             device, token = store.enroll(name.get())
-            credential = f"{device}.{token}"
+            secret["credential"] = f"{device}.{token}"
+            code = make_code(address.get().strip(), secret["credential"], self_signed_pem(args.cert))
             output.configure(state="normal")
-            output.insert("end", credential)
+            output.insert("end", code)
             output.configure(state="disabled")
-            output.pack(fill="x", pady=8)
+            ttk.Button(copy_row, text="Copy join code", style="Primary.TButton",
+                       command=lambda: copy(code)).pack(side="left")
+            result.pack(fill="x", pady=10, before=expandable)
             button.configure(state="disabled")
-            ttk.Button(panel, text="Copy credential", command=lambda: (
-                window.clipboard_clear(), window.clipboard_append(credential))).pack(anchor="w")
-            set_status(f"Enrolled {name.get().strip()}. Waiting for its worker to connect.")
+            set_status(f"Created a join code for {name.get().strip()}. It appears online once its worker starts.")
 
-        button = ttk.Button(panel, text="Create device credential", command=add, style="Primary.TButton")
-        button.pack(anchor="w")
+        button = ttk.Button(panel, text="Create join code", command=add, style="Primary.TButton")
+        button.pack(anchor="w", pady=(10, 0))
         setup = ttk.Frame(panel)
-        instructions = text_widget(setup, height=19, wrap="word", padx=8, pady=8)
-        instructions.insert("1.0", SETUP + "\n\n" +
-                            f'python worker.py --endpoint http://127.0.0.1:{args.port} '
-                            f'--credential-file device.token --adapter {store.campaign["adapter"]} '
-                            '--state worker-state')
-        instructions.configure(state="disabled")
+        instructions = text_widget(setup, height=12, wrap="word", padx=8, pady=8)
         instructions.pack(fill="both", expand=True)
 
         def toggle_setup():
             if setup.winfo_manager():
                 setup.pack_forget()
-                expandable.configure(text="Show worker setup")
-                dialog.geometry("690x270")
-            else:
-                setup.pack(fill="both", expand=True, pady=8)
-                expandable.configure(text="Hide worker setup")
-                dialog.geometry("780x600")
+                expandable.configure(text="Command-line setup")
+                return
+            ca = " --ca coordinator-ca.pem" if args.cert and self_signed_pem(args.cert) else ""
+            instructions.configure(state="normal")
+            instructions.delete("1.0", "end")
+            instructions.insert("1.0", SETUP + "\n\nCredential (after Create join code):\n" +
+                                secret.get("credential", "(create a join code first)") +
+                                "\n\npython worker.py --endpoint " + address.get().strip() +
+                                f" --credential-file device.token{ca} --adapter {store.campaign['adapter']} "
+                                "--state worker-state" + (
+                                    "\n\nSave coordinator-ca.pem from " + str(args.cert) if ca else ""))
+            instructions.configure(state="disabled")
+            setup.pack(fill="both", expand=True, pady=8)
+            expandable.configure(text="Hide command-line setup")
 
-        expandable = ttk.Button(panel, text="Show worker setup", command=toggle_setup)
-        expandable.pack(anchor="w", pady=(8, 0))
+        expandable = ttk.Button(panel, text="Command-line setup", command=toggle_setup)
+        expandable.pack(anchor="w", pady=(12, 0))
         return dialog
 
     def remove_device():
@@ -529,7 +749,12 @@ def desktop(store, args, coordinator, errors):
     refresh()
     if args.gui_smoke:
         dialog = device_dialog()
-        log_dialog = detail("Sample attempt log", lambda: "Sample output")
+        opened = [dialog]
+        if model["attempts"]:
+            opened.append(show_attempt(lease=next(iter(model["attempts"]))))
+        if model["devices"]:
+            device_view.selection_set(next(iter(model["devices"])))
+            opened.append(show_device())
 
         def descendants(widget):
             for child in widget.winfo_children():
@@ -537,7 +762,7 @@ def desktop(store, args, coordinator, errors):
                 yield from descendants(child)
 
         ttk_buttons = [child for child in descendants(dialog) if isinstance(child, ttk.Button)]
-        control = next(button for button in ttk_buttons if button.cget("text") == "Show worker setup")
+        control = next(button for button in ttk_buttons if button.cget("text") == "Command-line setup")
         assert style.lookup("Treeview", "background") == field
         assert style.lookup("Treeview", "foreground", ["selected"]) == "#ffffff"
         assert style.lookup("TEntry", "fieldbackground") == field
@@ -547,14 +772,14 @@ def desktop(store, args, coordinator, errors):
             assert "Qualification" in device_view["columns"]
             assert any(isinstance(child, ttk.Button) and child.cget("text") == "Test worker"
                        for child in device_tools.winfo_children())
-        for box in [child for parent in (dialog, log_dialog) for child in descendants(parent)
-                    if isinstance(child, tk.Text)]:
+        for box in [child for parent in opened for child in descendants(parent) if isinstance(child, tk.Text)]:
             assert box.cget("background") == field and box.cget("foreground") == ink
         control.invoke()
-        assert control.cget("text") == "Hide worker setup"
+        assert control.cget("text") == "Hide command-line setup"
         control.invoke()
-        assert control.cget("text") == "Show worker setup"
-        window.after(350, window.destroy)
+        assert control.cget("text") == "Command-line setup"
+        hold = float(os.environ.get("TRIALFLEET_SMOKE_HOLD", "0"))
+        window.after(int(hold * 1000) or 350, window.destroy)
     window.mainloop()
 
 

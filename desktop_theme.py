@@ -30,6 +30,7 @@ def dark_theme(window):
     style.configure("Panel.TLabel", background=panel_color, foreground=ink)
     style.configure("Muted.TLabel", foreground=muted)
     style.configure("Muted.Panel.TLabel", background=panel_color, foreground=muted)
+    style.configure("Eyebrow.TLabel", background=navy, foreground=accent, font=font(9, "bold"))
     style.configure("Eyebrow.Panel.TLabel", background=panel_color, foreground=muted, font=font(9, "bold"))
     style.configure("Metric.Panel.TLabel", background=panel_color, foreground=ink, font=font(19, "bold"))
     style.configure("Accent.Panel.TLabel", background=panel_color, foreground=accent, font=font(19, "bold"))

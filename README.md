@@ -24,7 +24,7 @@ TrialFleet runs those trials on **every machine your team owns**. A coordinator 
 <table>
 <tr>
 <td width="50%"><img src="docs/images/coordinator.png" alt="Coordinator dashboard"><br><sub><b>Coordinator.</b> Live KPIs, trials, devices, Pareto trade-offs and the verified best result. This is a real run: 40 PyTorch trials on 2 workers in about 5 minutes, reaching 0.981 validation accuracy.</sub></td>
-<td width="50%"><img src="docs/images/worker.png" alt="Worker app"><br><sub><b>Worker.</b> Connect a machine with a single credential file. It runs the mock, VLSI (WSL2) or any custom evaluator and shows its own jobs and logs.</sub></td>
+<td width="50%"><img src="docs/images/worker.png" alt="Worker app"><br><sub><b>Worker.</b> Connect a machine by pasting one join code. It runs the mock, VLSI (WSL2) or any custom evaluator and shows its own jobs and logs.</sub></td>
 </tr>
 </table>
 
@@ -58,7 +58,7 @@ flowchart LR
 
 1. **Describe the search.** Write a campaign JSON with knobs, objectives, constraints and a budget.
 2. **Plug in your evaluator.** Use any command, or `trialfleet_sdk.run(evaluate)`.
-3. **Add machines.** Each worker gets its own credential, passes a worker test, then pulls trials.
+3. **Add machines.** Create a join code in the coordinator and paste it into the Worker app. Each worker passes a worker test, then pulls trials.
 4. **Get a verified winner.** Export the best run with artifacts, logs and checksums.
 
 ## Quickstart
@@ -75,10 +75,9 @@ In the coordinator, open **Devices → Start local mock worker**, then **Start d
 
 ```bash
 python app.py --campaign examples/ml-pytorch/campaign.json --db .state/ml.sqlite
-# in the app: Devices → Add device, save the credential file, then on any machine:
-python worker.py --endpoint http://127.0.0.1:8765 --credential-file device.token \
-  --gpus 0 --adapter-name ml-pytorch --adapter-command python examples/ml-pytorch/evaluator.py
 ```
+
+Then in the coordinator click **Devices → Add device → Create join code**, and in the Worker app paste the code, choose **Custom** with `examples/ml-pytorch/worker.json`, and click **Start worker**.
 
 Prebuilt apps are on the download site, which `build_desktop.py site` generates. See [docs/operations.md](docs/operations.md) for devices, HTTPS, resuming, releases and updates.
 
@@ -170,4 +169,4 @@ Run the 36 tests with `python -m unittest discover -s tests -q`.
 
 ## Security notes
 
-Each device has its own bearer credential, and the coordinator stores only a hash of it. Keep `device.token` files out of chat, logs and Git. Use HTTPS or an SSH tunnel beyond loopback ([guide](docs/operations.md#https)). Release manifests are signed with an Ed25519 key that never leaves the publisher's machine. Evaluator commands are configured locally on each worker, so the coordinator can send parameters but never commands.
+Each device has its own bearer credential, and the coordinator stores only a hash of it. Keep `device.token` files out of chat, logs and Git. Workers on other computers connect over HTTPS with a certificate the coordinator creates and the join code pins ([guide](docs/operations.md#add-a-worker)). Release manifests are signed with an Ed25519 key that never leaves the publisher's machine. Evaluator commands are configured locally on each worker, so the coordinator can send parameters but never commands.
