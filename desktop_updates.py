@@ -60,13 +60,16 @@ class Update:
 
 
 def release_candidate(feed, product, current=VERSION, target=None, public_key=None):
+    # Resolve the signature and relative package links against the configured feed
+    # URL, not the redirect target: hosts such as GitHub Releases redirect each
+    # asset to its own signed storage URL, where "<path>.sig" does not exist.
     with open_url(feed, timeout=8) as response:
-        origin = validate_url(response.geturl())
+        validate_url(response.geturl())
         data = response.read(65537)
     if len(data) > 65536:
         raise ValueError("Release manifest is too large")
     if public_key:
-        scheme, host, path, query, _ = urllib.parse.urlsplit(origin)
+        scheme, host, path, query, _ = urllib.parse.urlsplit(feed)
         signature_url = urllib.parse.urlunsplit((scheme, host, path + ".sig", query, ""))
         with open_url(signature_url, timeout=8) as response:
             signature = base64.b64decode(response.read(1024).strip(), validate=True)
@@ -85,7 +88,7 @@ def release_candidate(feed, product, current=VERSION, target=None, public_key=No
     size = package.get("size")
     if size is not None and type(size) is not int:
         raise ValueError("The package size must be an integer")
-    return Update(version, validate_url(urllib.parse.urljoin(origin, package["url"])), digest, size)
+    return Update(version, validate_url(urllib.parse.urljoin(feed, package["url"])), digest, size)
 
 
 def available_update(feed, product, current=VERSION, target=None):
