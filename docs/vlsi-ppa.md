@@ -8,6 +8,8 @@ The campaigns are in [`campaigns/`](../campaigns): `ppa-clock-probe.json`, `ppa-
 
 For this design, `time = cycles × (clock period − slack)`, and `energy = power × time`. Area counts standard-cell instances; the SRAM macros are fixed. The biggest wins therefore come from RTL changes that cut cycles. Next comes the tightest clock period that closes timing. Flow knobs come last. A practical loop has three levels: generate RTL variants (by hand or with an LLM agent), pin one campaign per promising commit, probe the clock, then tune the flow with TPE.
 
+In the coordinator app the headline card reads **Combined vs baseline**. Time, area and energy have equal weights and each is divided by its baseline value, so the combined score is 1.0 at the 25 ns baseline. "12.0% better" means the best trial's average of the three ratios is 0.88. The **Trade-offs** tab lists every trial that no other trial beats on all three metrics at once.
+
 ## Prepare the accelerator campaign
 
 The supplied campaign uses the completed `dev` revision `e88f905088d6398b7e7e3e898a2dea737873b1ca`. Every worker needs that commit in its own clone. Keep the clone and worker spool on the Linux filesystem when using WSL2. The desktop can run on Windows.
