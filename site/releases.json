@@ -1,33 +1,33 @@
 {
-  "version": "0.3.8",
+  "version": "0.3.9",
   "downloads": [
     {
       "app": "coordinator",
       "platform": "linux-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.8/trialfleet-coordinator-0.3.8-linux-x64.tar.gz",
-      "size": 53395559,
-      "sha256": "774c33abdfb95153fa46e3eda653569b0e1f9f563c963b74bb278743ed8540a4"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.9/trialfleet-coordinator-0.3.9-linux-x64.tar.gz",
+      "size": 53398280,
+      "sha256": "ec55c58eb6680bd657c09e84220d66053f1cd9edefacc5aac1081e32d9d9f868"
     },
     {
       "app": "worker",
       "platform": "linux-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.8/trialfleet-worker-0.3.8-linux-x64.tar.gz",
-      "size": 51971159,
-      "sha256": "3dc53bb7ac91172d0283cf7c894949d2af5ed16b36bb2d441ab2bac17ac7c2df"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.9/trialfleet-worker-0.3.9-linux-x64.tar.gz",
+      "size": 51973943,
+      "sha256": "c84541a1722e906603ce415394007dc131e37ad58f673989f4ff611761c289b3"
     },
     {
       "app": "coordinator",
       "platform": "windows-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.8/trialfleet-coordinator-0.3.8-windows-x64.zip",
-      "size": 26655357,
-      "sha256": "d77c0aac0bec0be67dd1829132ed814e8f3b204afa983d1e775a430dc5cba9ba"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.9/trialfleet-coordinator-0.3.9-windows-x64.zip",
+      "size": 26668820,
+      "sha256": "75516f834936ce894bdab9a497384ec7649a79dc6c2f2ef453db2b55d03ca3aa"
     },
     {
       "app": "worker",
       "platform": "windows-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.8/trialfleet-worker-0.3.8-windows-x64.zip",
-      "size": 25601293,
-      "sha256": "63f72aeb5ec0c878566110d980ce99683816957693e6ba2adb1d02c4631b5286"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.9/trialfleet-worker-0.3.9-windows-x64.zip",
+      "size": 25613615,
+      "sha256": "0dd6b91b71f69ce21f78f858e66adc01ab1dba5129ea75656807db657042277c"
     }
   ]
 }
