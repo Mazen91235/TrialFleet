@@ -5,6 +5,24 @@
   "space": {
     "CLOCK_PERIOD": [20, 18, 17]
   },
+  "ordered_sweep": {
+    "parameter": "CLOCK_PERIOD",
+    "order": "descending",
+    "prune_on": {
+      "reason": "Course signoff checks failed",
+      "field": "checks",
+      "checks": {
+        "setup_ws_tt": {"below": 0},
+        "hold_ws_tt": {"min": 0},
+        "magic_drc": {"equals": 0},
+        "klayout_drc": {"equals": 0},
+        "lvs": {"equals": 0},
+        "antenna_nets": {"equals": 0},
+        "xor": {"equals": 0},
+        "route_drc": {"equals": 0}
+      }
+    }
+  },
   "seeds": [
     {"CLOCK_PERIOD": 20},
     {"CLOCK_PERIOD": 18},

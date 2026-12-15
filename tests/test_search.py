@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from benchmark import objectives as two_basin  # noqa: E402
-from search import (contains, dimensions, fingerprint, propose, sample, score, space_size,  # noqa: E402
+from search import (baseline_score, contains, dimensions, fingerprint, load_campaign, propose, sample, score, space_size,  # noqa: E402
                     validate_campaign)
 from store import Store  # noqa: E402
 from trialfleet_sdk import run  # noqa: E402
@@ -26,6 +26,22 @@ BASE = {"adapter": "test", "objectives": {"loss": {"direction": "min", "scale": 
 
 def campaign(**changes):
     return validate_campaign(json.loads(json.dumps(BASE | changes)))
+
+
+class BaselineTests(unittest.TestCase):
+    def test_reference_can_be_outside_the_search_space(self):
+        probe = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        self.assertNotIn(25, probe["space"]["CLOCK_PERIOD"])
+        self.assertEqual(baseline_score(probe), 1)
+        measured = {"time_ms": .25661, "area_mm2": .96161, "energy_uJ": 7.3533}
+        self.assertAlmostEqual(score(probe, measured), .9201, places=4)
+        probe["baseline_metrics"] = measured
+        self.assertAlmostEqual(baseline_score(probe), .9201, places=4)
+
+    def test_missing_reference_uses_a_verified_first_seed(self):
+        config = campaign(space={"value": [1, 2]}, seeds=[{"value": 1}])
+        self.assertIsNone(baseline_score(config, [{"params": {"value": 2}, "metrics": {"loss": 1}}]))
+        self.assertEqual(baseline_score(config, [{"params": {"value": 1}, "metrics": {"loss": 3}}]), 3)
 
 
 def optimise(config, evaluate, budget):

@@ -11,12 +11,14 @@ import urllib.parse
 from pathlib import Path
 
 from desktop_updates import VERSION, platform_id, validate_url
+from legacy_workloads import LEGACY_EVALUATOR
 from release_keys import generate_key_pair, sign_release
 
 ROOT = Path(__file__).resolve().parent
 BUILDS = ROOT / ".build"
 DIST = ROOT / "dist"
-SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py", "runtime_config.py")
+SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py", "runtime_config.py",
+                "legacy_workloads.py")
 
 
 def freeze(name, script, destination, *, windowed=False):
@@ -26,6 +28,8 @@ def freeze(name, script, destination, *, windowed=False):
     if windowed:
         command += ["--windowed", "--add-data", f"{ROOT / 'VERSION'}:.",
                     "--add-data", f"{ROOT / 'campaigns'}:campaigns"]
+    else:
+        command += ["--add-data", f"{ROOT / LEGACY_EVALUATOR}:{LEGACY_EVALUATOR.parent.as_posix()}"]
     subprocess.run([*command, str(ROOT / script)], cwd=ROOT, check=True)
 
 
@@ -52,6 +56,8 @@ def native(feed, public_key=None):
             source.mkdir()
             for file in SOURCE_FILES:
                 shutil.copy2(ROOT / file, source)
+            (source / LEGACY_EVALUATOR.parent).mkdir(parents=True)
+            shutil.copy2(ROOT / LEGACY_EVALUATOR, source / LEGACY_EVALUATOR)
         archive = Path(shutil.make_archive(str(destination / f"{name}-{VERSION}-{target}"),
                                           "zip" if os.name == "nt" else "gztar",
                                           root_dir=working, base_dir=name))

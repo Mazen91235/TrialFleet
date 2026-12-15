@@ -92,7 +92,8 @@ def dark_theme(window):
 def stat_card(parent, label, variable, accent=False):
     """A dashboard tile: small caps label above a large value."""
     card = ttk.Frame(parent, style="Card.TFrame", padding=(16, 12))
-    ttk.Label(card, text=label.upper(), style="Eyebrow.Panel.TLabel").pack(anchor="w")
+    caption = {"text": label.upper()} if isinstance(label, str) else {"textvariable": label}
+    ttk.Label(card, **caption, style="Eyebrow.Panel.TLabel").pack(anchor="w")
     ttk.Label(card, textvariable=variable, style="Accent.Panel.TLabel" if accent else "Metric.Panel.TLabel"
               ).pack(anchor="w", pady=(4, 0))
     return card

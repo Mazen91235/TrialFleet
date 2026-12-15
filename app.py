@@ -22,14 +22,14 @@ from records import export, journal
 from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
 from join import make_code, read_code, self_signed_pem, worker_endpoint
-from search import fingerprint, frontier, load_campaign, score, vector
+from search import baseline_score, fingerprint, frontier, load_campaign, score, vector
 from store import Store
 from worker import locked
 
 ROOT = Path(__file__).resolve().parent
 
 SETUP = """Command-line workers (Linux, WSL2, servers, Codespaces)
-Copy this repository to the machine and install Python 3.12+ and the project's tools. Save the credential below in a file named device.token that only you can read, then run the command below. For PPA, follow docs/vlsi-ppa.md first. For a coordinator that is not reachable directly, open an SSH tunnel and use http://127.0.0.1 as the address."""
+Copy this repository to the machine and install Python 3.12+ and the evaluator's tools. Save the credential below in a private device.token file. For a custom workload, use the evaluator command and environment from your Worker JSON."""
 
 
 def campaign_label(path):
@@ -78,7 +78,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     title_row.pack(anchor="w")
     ttk.Label(title_row, text="◆", style="Brand.TLabel").pack(side="left", padx=(0, 8))
     ttk.Label(title_row, text="TrialFleet", style="Title.TLabel").pack(side="left")
-    policy_name = "custom policy" if args.policy else store.campaign.get("policy", "auto").replace("auto", "TPE")
+    policy_name = ("custom policy" if args.policy else "ordered sweep" if store.ordered_sweep
+                   else store.campaign.get("policy", "auto").replace("auto", "TPE"))
     ttk.Label(brand, style="Muted.TLabel",
               text=f"{campaign_label(args.campaign)} · adapter {store.campaign['adapter']} · {policy_name} search · "
                    f"listening on {args.bind}:{args.port}").pack(anchor="w", pady=(2, 0))
@@ -113,16 +114,17 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     cards.pack(fill="x", pady=(16, 12))
     objectives = store.campaign["objectives"]
     # The headline card shows the best trial's "score_metric" under "score_label".
-    # Without them it shows the single heaviest objective, or the combined score
-    # when objectives tie (for example equal-weight PPA metrics).
+    # Without them it shows the single heaviest objective, or the combined score when objectives tie.
     weights = {name: spec.get("weight", 1) if isinstance(spec, dict) else 1 for name, spec in objectives.items()}
     heaviest = [name for name, weight in weights.items() if weight == max(weights.values())]
     primary = store.campaign.get("score_metric") or (heaviest[0] if len(heaviest) == 1 else None)
-    best_label = store.campaign.get("score_label") or ("Best score" if primary else "Combined vs baseline")
+    label_override = store.campaign.get("score_label")
+    best_label = label_override or ("Best score" if primary else "Combined score")
+    best_caption = tk.StringVar(value=best_label.upper())
     for column, (key, label) in enumerate(((("best", best_label)), ("trials", "Trials passed"),
                                            ("running", "Running now"), ("workers", "Workers online"))):
         cards.columnconfigure(column, weight=1, uniform="kpi")
-        stat_card(cards, label, kpi[key], accent=key == "best").grid(
+        stat_card(cards, best_caption if key == "best" else label, kpi[key], accent=key == "best").grid(
             row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 10, 0))
     best_box = ttk.Frame(outer, style="Card.TFrame", padding=(16, 12))
     best_box.pack(fill="x", pady=(0, 10))
@@ -535,13 +537,16 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 expandable.configure(text="Command-line setup")
                 return
             ca = " --ca coordinator-ca.pem" if args.cert and self_signed_pem(args.cert) else ""
+            adapter = store.campaign["adapter"]
+            custom = "" if adapter == "mock" else (
+                f" --adapter-name \"{adapter}\" --adapter-command python3 evaluator.py"
+            )
             instructions.configure(state="normal")
             instructions.delete("1.0", "end")
             instructions.insert("1.0", SETUP + "\n\nCredential (after generating a join code):\n" +
                                 secret.get("credential", "(create a join code first)") +
                                 "\n\npython worker.py --endpoint " + address.get().strip() +
-                                f" --credential-file device.token{ca} --adapter {store.campaign['adapter']} "
-                                "--state worker-state" + (
+                                f" --credential-file device.token{ca} --state worker-state{custom}" + (
                                     "\n\nSave coordinator-ca.pem from " + str(args.cert) if ca else ""))
             instructions.configure(state="disabled")
             setup.pack(fill="both", expand=True, pady=8)
@@ -818,15 +823,15 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             if primary in metrics:
                 kpi["best"].set(f"{metrics[primary]:.4g}")
             else:
-                # Several targets: report the weighted combined score as a gain over the
-                # first seed (the baseline) once it is verified, else the raw score.
-                seeds = store.campaign.get("seeds") or [None]
-                base = next((score(store.campaign, model["trials"][row["trial"]]["metrics"]) for row in verified
-                             if seeds[0] and fingerprint(model["trials"][row["trial"]]["params"]) == fingerprint(seeds[0])), None)
+                base = baseline_score(store.campaign, (model["trials"][row["trial"]] for row in verified))
                 if base:
-                    kpi["best"].set(f"{(base - best['score']) / abs(base):.1%} better")
+                    change = (base - best["score"]) / abs(base)
+                    kpi["best"].set(f"{abs(change):.1%} {'better' if change > 0 else 'worse'}"
+                                    if change else "0.0% change")
+                    best_caption.set((label_override or "Combined vs baseline").upper())
                 else:
                     kpi["best"].set(f"{best['score']:.4g}")
+                    best_caption.set(best_label.upper())
             summary.set(f"Trial {top[0]}  ·  {top[5]}  ·  on {top[2]}")
         for messages in (errors, notifications):
             while not messages.empty():

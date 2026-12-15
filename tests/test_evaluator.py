@@ -9,8 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from evaluate import ppa
+import runpy
 from telemetry import Sampler
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/vlsi-ppa/evaluator.py'
 
 FAKE_FLOW = """
 import json
@@ -49,11 +52,11 @@ class EvaluatorTests(unittest.TestCase):
                        "phase": "verify", "lease": "mock-fixture", "threads": 2}
             tooling = (folder, folder, dict(os.environ), lambda argv: [sys.executable, str(stub), *argv],
                        {"fixture": "yes"})
-            with patch("evaluate.preflight", return_value=tooling), \
-                    patch("evaluate.stage_source", return_value=(source, course)), \
-                    patch("evaluate.oom_counter", return_value=None):
-                with patch("sys.stdout", sys.__stdout__):
-                    outcome = ppa(request, folder)
+            evaluate = runpy.run_path(str(EXAMPLE))["ppa"]
+            with patch.dict(evaluate.__globals__, {"preflight": lambda *_: tooling,
+                                                    "stage_source": lambda *_: (source, course),
+                                                    "oom_counter": lambda: None}):
+                outcome = evaluate(request, folder)
             self.assertEqual(outcome["status"], "passed")
             self.assertTrue(outcome["validated"])
             self.assertEqual(outcome["metrics"], {"time_ms": 1050})

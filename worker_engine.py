@@ -15,7 +15,7 @@ def main():
     elif mode == "worker":
         worker.main(args)
     elif mode == "evaluate":
-        # Restore the host library search path for the external course tools.
+        # Restore the host library search path for the external evaluator tools.
         if FROZEN and sys.platform.startswith("linux"):
             restore_linux_library_path(os.environ)
         evaluate.main(args)

@@ -50,13 +50,13 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 
-DISPLAY_KEYS = frozenset({"score_label", "score_metric", "log_limit_mb"})
+RUNTIME_KEYS = frozenset({"score_label", "score_metric", "baseline_metrics", "log_limit_mb", "ordered_sweep"})
 LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned", "superseded"}
 
 
 def campaign_key(campaign):
-    """Identity of a campaign's search; display-only fields may change freely."""
-    return fingerprint({name: value for name, value in campaign.items() if name not in DISPLAY_KEYS})
+    """Identity of the trial space, evaluator and ranking inputs."""
+    return fingerprint({name: value for name, value in campaign.items() if name not in RUNTIME_KEYS})
 
 class Store:
     def __init__(self, path, campaign, clock=time.time, lease_seconds=DEFAULT_TIMING["lease_seconds"],
@@ -88,7 +88,7 @@ class Store:
                 # Prefix the created objects. Foreign keys and index targets resolve within that schema.
                 db.executescript(re.sub(r"(IF NOT EXISTS )(\w+)", r"\g<1>workers.\2", SCHEMA))
         with self.transaction() as db:
-            # Display-only fields may change without invalidating the results database.
+            # Runtime options apply to future decisions without invalidating recorded results.
             key = campaign_key(campaign)
             row = db.execute("SELECT value FROM settings WHERE name='campaign'").fetchone()
             if row and row["value"] != key:
@@ -129,8 +129,8 @@ class Store:
         with self.transaction() as db:
             if value is not None:
                 db.execute("UPDATE settings SET value=? WHERE name=?", (str(int(value)), name))
-                if name == "paused" and not value and self.clock_probe:
-                    self.fill_clock_pool(db)
+                if name == "paused" and not value and self.ordered_sweep:
+                    self.fill_ordered_pool(db)
             return db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()[0] == "1"
 
     def import_workers(self, db):
@@ -297,37 +297,46 @@ class Store:
             self.close_attempt(db, schema, row, "expired", {"reason": "lease expired"}, retry=True)
 
     @property
-    def clock_probe(self):
-        return (self.campaign["adapter"] == "ppa" and set(self.campaign["space"]) == {"CLOCK_PERIOD"}
-                and self.candidates and not self.campaign.get("screen") and self.policy is None)
+    def ordered_sweep(self):
+        if self.policy is None:
+            return self.campaign.get("ordered_sweep")
 
-    def fill_clock_pool(self, db):
-        known = {row["params"]["CLOCK_PERIOD"] for row in self.read_trials(db, include_qualifications=False)}
-        for _, candidate in sorted(self.candidates, key=lambda item: item[1]["CLOCK_PERIOD"], reverse=True):
+    def fill_ordered_pool(self, db):
+        parameter = self.ordered_sweep["parameter"]
+        known = {row["params"][parameter] for row in self.read_trials(db, include_qualifications=False)}
+        for _, candidate in sorted(self.candidates, key=lambda item: item[1][parameter],
+                                   reverse=self.ordered_sweep["order"] == "descending"):
             if len(known) >= self.campaign["budget"]:
                 break
-            clock = candidate["CLOCK_PERIOD"]
-            if clock not in known:
+            value = candidate[parameter]
+            if value not in known:
                 db.execute("INSERT INTO trials(key,params,phase,status) VALUES (?,?,'verify','queued')",
                            (fingerprint([candidate, "verify"]), encode(candidate)))
-                known.add(clock)
+                known.add(value)
 
-    def prune_faster_clocks(self, db, row, result):
-        checks = result.get("checks")
-        if not self.clock_probe or result.get("reason") != "Course signoff checks failed" or not isinstance(checks, dict):
+    def prune_ordered_sweep(self, db, row, result):
+        if not (sweep := self.ordered_sweep):
             return
-        slack = checks.get("setup_ws_tt")
-        counts = ("magic_drc", "klayout_drc", "lvs", "antenna_nets", "xor", "route_drc")
-        hold = checks.get("hold_ws_tt")
-        if (type(slack) not in (int, float) or not math.isfinite(slack) or slack >= 0
-                or type(hold) not in (int, float) or hold < 0 or any(checks.get(key) != 0 for key in counts)):
+        rule = sweep["prune_on"]
+        evidence = result.get(rule["field"])
+        if result.get("reason") != rule["reason"] or not isinstance(evidence, dict):
             return
-        period = json.loads(db.execute("SELECT params FROM trials WHERE id=?", (row["trial"],)).fetchone()[0])["CLOCK_PERIOD"]
-        self.fill_clock_pool(db)
-        reason = {"reason": f"Pruned by clock-probe policy after {period:g} ns failed setup timing ({slack:g} ns slack).",
+        for name, condition in rule["checks"].items():
+            value = evidence.get(name)
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or ("equals" in condition and value != condition["equals"])
+                    or ("min" in condition and value < condition["min"])
+                    or ("below" in condition and value >= condition["below"])):
+                return
+        parameter = sweep["parameter"]
+        boundary = json.loads(db.execute("SELECT params FROM trials WHERE id=?", (row["trial"],)).fetchone()[0])[parameter]
+        self.fill_ordered_pool(db)
+        reason = {"reason": f"Pruned by ordered sweep after {parameter}={boundary:g}: {rule['reason']}",
                   "source_attempt": row["id"]}
         for trial in self.read_trials(db, include_qualifications=False):
-            if trial["params"]["CLOCK_PERIOD"] >= period or trial["status"] not in ("queued", "running"):
+            value = trial["params"][parameter]
+            later = value < boundary if sweep["order"] == "descending" else value > boundary
+            if not later or trial["status"] not in ("queued", "running"):
                 continue
             active = db.execute("SELECT * FROM attempts WHERE trial=? AND status='running'", (trial["id"],)).fetchone()
             if active:
@@ -714,7 +723,7 @@ class Store:
             retry = status in {"oom", "interrupted", "environment"}
             self.close_attempt(db, schema, row, status, result, retry)
             if status == "failed" and not qualification:
-                self.prune_faster_clocks(db, row, result)
+                self.prune_ordered_sweep(db, row, result)
             if status == "oom":
                 db.execute(f"UPDATE {self.registry}.devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
             if status == "environment" and not qualification:

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from protocol import Client
 from runtime_config import DEFAULT_TIMING, validate_timing
+from legacy_workloads import LEGACY_ADAPTER, LEGACY_EVIDENCE
 from telemetry import Sampler
 from desktop_runtime import FROZEN, SleepGuard
 
@@ -133,7 +134,7 @@ def cleanup_matches(path, parts):
 
 
 def cleanup_run(folder, patterns):
-    protected = {"request.json", "result.json", "ack.json", "process.json", "artifact.tar.gz", "ppa.json",
+    protected = {"request.json", "result.json", "ack.json", "process.json", "artifact.tar.gz", LEGACY_EVIDENCE,
                  "cleanup-done.json"}
 
     def preserved(path):
@@ -504,7 +505,7 @@ def main(argv=None):
     parser.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--host-storage", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--state", default="worker-state")
-    parser.add_argument("--adapter", choices=("mock", "ppa"), default="mock")
+    parser.add_argument("--adapter", choices=("mock", LEGACY_ADAPTER), default="mock", help=argparse.SUPPRESS)
     parser.add_argument("--adapter-command", nargs=argparse.REMAINDER,
                         help="Trusted evaluator argv on this worker, including flags. Put this option last.")
     parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")

@@ -85,7 +85,9 @@ def launch_worker(values, home, session):
         restore_linux_library_path(env)
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     mode = values["mode"]
-    adapter = "mock" if mode == "Mock" else "ppa"
+    if mode not in ("Mock", "Custom"):
+        raise ValueError("Choose Mock or Custom.")
+    adapter = "mock"
     custom = None
     if mode == "Custom":
         custom = read(Path(values["evaluator"]).expanduser())
@@ -109,33 +111,28 @@ def launch_worker(values, home, session):
     ca = Path(values["ca"]).expanduser().resolve() if values["ca"] else None
     if ca and not ca.is_file():
         raise ValueError("The selected CA file does not exist")
-    argv = ["--endpoint", endpoint, "--adapter", "mock" if custom else adapter,
+    argv = ["--endpoint", endpoint,
             "--slots", str(slots), "--threads", str(threads)]
     filename = f"desktop-{session}"
 
-    distro = custom.get("wsl_distribution") if custom else values["distro"] if mode == "PPA (WSL2)" else None
+    distro = custom.get("wsl_distribution") if custom else None
     custom_command = custom["argv"] if custom else []
     if distro:
+        from legacy_workloads import worker_state_probe
+
         if os.name != "nt" or not isinstance(distro, str):
             raise ValueError("Select a WSL distribution only on a Windows host.")
-        if not distro:
-            raise ValueError("Enter the WSL distribution name")
 
         def linux_path(value):
             return value if value.startswith("/") else wsl_output(distro, "wslpath", "-a", "-u", value)
 
         remote_root = (linux_path(values["state"]) if values["state"] else
-                       wsl_output(distro, "sh", "-c", 'printf "%s" "$HOME/.local/state/ppa-coordinator/worker"'))
+                       wsl_output(distro, "sh", "-c", worker_state_probe()))
         local_root = Path(wsl_output(distro, "wslpath", "-a", "-w", remote_root))
         source = ROOT / "worker-source" if FROZEN else ROOT
-        if custom:
-            env_override = [key + "=" + (linux_path(value) if Path(value).is_absolute() else value)
-                            for key, value in variables.items()]
-            custom_command = [linux_path(value) if Path(value).is_absolute() else value for value in custom_command]
-        elif values["repo"]:
-            env_override = ["AGENT_PPA_REPO=" + linux_path(values["repo"])]
-        else:
-            env_override = []
+        env_override = [key + "=" + (linux_path(value) if Path(value).is_absolute() else value)
+                        for key, value in variables.items()]
+        custom_command = [linux_path(value) if Path(value).is_absolute() else value for value in custom_command]
         command = [*wsl_base(distro), "bash", "-lc", 'exec "$@"', "trialfleet-worker",
                    "env", *env_override, "python3", linux_path(str(source / "worker.py")), *argv,
                    "--credential-file", linux_path(str(credential)), "--state", remote_root,
@@ -150,13 +147,9 @@ def launch_worker(values, home, session):
             command += (["--windows-relay", linux_path(worker_command()[0])] if FROZEN
                         else ["--windows-python", linux_path(sys.executable)])
     else:
-        if mode == "PPA" and os.name == "nt":
-            raise ValueError("Choose PPA (WSL2) on Windows")
         local_root = Path(values["state"]).expanduser().resolve() if values["state"] else home / "worker"
         if custom:
             env.update(variables)
-        elif values["repo"]:
-            env["AGENT_PPA_REPO"] = str(Path(values["repo"]).expanduser().resolve())
         command = [*worker_command(), *argv, "--credential-file", str(credential),
                    "--state", str(local_root), "--status-file", str(local_root / (filename + ".json")),
                    "--stop-file", str(local_root / (filename + ".stop"))]
@@ -236,17 +229,9 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     settings = home / "worker-settings.json"
     saved = safe_read(settings)
-    if saved.get("mode") in ("PPA", "PPA (WSL2)"):
-        source = ROOT / "worker-source" if FROZEN else ROOT
-        migrated = home / "ppa-worker.json"
-        if not migrated.exists():
-            config = {"adapter": "ppa", "argv": ["python3", str(source / "evaluate.py"), "ppa"],
-                      "env": {"AGENT_PPA_REPO": saved.get("repo", "")},
-                      "cleanup": ["source/config/runs/ppa_*"]}
-            if os.name == "nt":
-                config["wsl_distribution"] = saved.get("distro") or "Ubuntu"
-            write(migrated, config)
-        saved.update(mode="Custom", evaluator=str(migrated))
+    from legacy_workloads import migrate_worker_settings
+
+    migrate_worker_settings(saved, home, ROOT / "worker-source" if FROZEN else ROOT, os.name == "nt")
     window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.",
                                   size=(1020, 840))
     notebook = ttk.Notebook(outer)
@@ -256,7 +241,7 @@ def main():
     notebook.add(setup, text="Connection")
     notebook.add(monitor, text="Monitor")
     defaults = {"endpoint": "http://127.0.0.1:8765", "credential": "", "ca": "", "state": "",
-                "mode": "Mock", "slots": "1", "threads": "4", "repo": "", "distro": "Ubuntu", "evaluator": ""}
+                "mode": "Mock", "slots": "1", "threads": "4", "evaluator": ""}
     variables = {key: tk.StringVar(value=saved.get(key, value)) for key, value in defaults.items()}
     join_code = tk.StringVar()
     joined = tk.StringVar()
@@ -624,9 +609,7 @@ def main():
              "- **A join code** from whoever runs the coordinator (Devices → Add device → Create join code).\n")
             + "- **For the demo (Mock):** nothing else.\n"
             "- **For your own project (Custom):** the project's evaluator JSON, e.g. "
-            "`examples/ml-pytorch/worker.json`, and its tools installed (Python, PyTorch…).\n"
-            "- **For VLSI PPA:** " + ("WSL2 Ubuntu" if os.name == "nt" else "Linux") +
-            " with the course tools and the accelerator checkout (see the PPA guide).")),
+            "`examples/ml-pytorch/worker.json`, and the tools it requires.")),
         Step(section="1 · Connect", title="Paste the join code", before=to_setup,
              target=lambda: [join_entry, paste_button], side="below", body=(
             "Click **Paste** after copying the code on the coordinator. It holds the coordinator's address, this "
@@ -646,7 +629,7 @@ def main():
             "- **Trials at the same time**: start with 1. Use the number of GPUs for GPU work, or more on a "
             "big CPU machine.\n"
             "- **Evaluator threads per trial**: parallel jobs or threads requested from the evaluator. "
-            "For PPA, 4 means `-j 4`. The operating system schedules those threads.\n"
+            "The operating system schedules those threads.\n"
             "- **Logical CPUs** are the CPU processors visible to the Worker, including hardware threads. "
             "Use that count when budgeting trials at once × threads.")),
         Step(section="Advanced", title="Rarely needed settings", before=to_setup, target=lambda: more,

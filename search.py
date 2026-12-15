@@ -205,6 +205,24 @@ def validate_campaign(campaign):
         raise ValueError(f"Unknown policy {policy!r}. Use one of {', '.join(sorted(POLICIES))}")
     if policy == "grid" and not enumerable(campaign):
         raise ValueError(f"Grid search needs a finite space of at most {ENUMERATE_LIMIT:,} points")
+    if "ordered_sweep" in campaign:
+        sweep = campaign["ordered_sweep"]
+        if not isinstance(sweep, dict) or len(campaign["space"]) != 1 or campaign.get("screen"):
+            raise ValueError("ordered_sweep requires a single numeric parameter and no screening")
+        parameter, choices = next(iter(campaign["space"].items()))
+        if (parameter != sweep.get("parameter") or sweep.get("order") not in ("ascending", "descending")
+                or not isinstance(choices, list) or not all(_number(value) for value in choices)
+                or not enumerable(campaign)):
+            raise ValueError("ordered_sweep requires finite numeric choices and an explicit order")
+        rule = sweep.get("prune_on")
+        if (not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) and rule[key]
+                                                for key in ("reason", "field"))
+                or not isinstance(rule.get("checks"), dict) or not rule["checks"]):
+            raise ValueError("ordered_sweep prune_on requires a reason, evidence field and checks")
+        for check in rule["checks"].values():
+            if (not isinstance(check, dict) or not check or check.keys() - {"equals", "min", "below"}
+                    or not all(_number(value) for value in check.values())):
+                raise ValueError("ordered_sweep checks use numeric equals, min or below")
     for seed in campaign.get("seeds", []):
         if not contains(campaign, seed):
             raise ValueError("Every seed must belong to the configured search space")
@@ -221,6 +239,10 @@ def validate_campaign(campaign):
     for key in ("score_label", "score_metric"):
         if key in campaign and (not isinstance(campaign[key], str) or not campaign[key].strip()):
             raise ValueError(f"{key} must be a non-empty string")
+    if "baseline_metrics" in campaign:
+        if not isinstance(campaign["baseline_metrics"], dict):
+            raise ValueError("baseline_metrics must map objective names to numeric values")
+        vector(campaign, campaign["baseline_metrics"])
     for key in ("budget", "seconds", "memory_mb", "disk_mb"):
         if not isinstance(campaign.get(key), int) or campaign[key] < 1:
             raise ValueError(f"Expected a positive integer for {key}")
@@ -269,6 +291,19 @@ def score(campaign, metrics):
     values = vector(campaign, metrics)
     weights = [axis.get("weight", 1) for axis in campaign["objectives"].values()]
     return sum(weight * value for weight, value in zip(weights, values)) / sum(weights)
+
+
+def baseline_score(campaign, verified_trials=()):
+    """Use the configured reference, the qualification reference, then a verified first seed."""
+    qualification = campaign.get("qualification", {})
+    reference = campaign.get("baseline_metrics")
+    if reference is None:
+        reference = qualification.get("exact_metrics", {}) | qualification.get("relative_metrics", {})
+    if campaign["objectives"].keys() <= reference.keys():
+        return score(campaign, reference)
+    seeds = campaign.get("seeds", [])
+    return next((score(campaign, trial["metrics"]) for trial in verified_trials
+                 if seeds and trial["params"] == seeds[0]), None)
 
 
 def violations(campaign, metrics):
