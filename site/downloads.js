@@ -63,7 +63,7 @@ async function showDownloads() {
   const suggested = document.getElementById("suggested");
   try {
     const target = await detectedTarget(navigator);
-    let release = window.TRIALFLEET_RELEASE || window.PPA_RELEASE;
+    let release = window.TRIALFLEET_RELEASE;
     if (!release) {
       const response = await fetch("releases.json");
       if (!response.ok) throw new Error("Release manifest is unavailable");

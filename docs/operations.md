@@ -10,7 +10,7 @@ Each window has a guided tour that starts the first time you open it: what files
 
 Closing an app never leaves work running in the background. If trials are running, the app asks first. It then stops them, reports them to the coordinator as interrupted so they can be handed out again, and ends every process it started. On Windows this holds even if the app crashes, because its processes share a job that Windows closes with the app.
 
-The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x64 TAR.GZ packages. Extract the whole archive and run its main executable. The helper engine and runtime folders stay beside it. The Linux packages are built on Ubuntu 24.04. Windows runs the mock workload locally and can launch PPA in WSL2 with the course tools and Python installed there. The Linux GUI runs PPA with an existing Linux course installation and system Python.
+The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x64 TAR.GZ packages. Extract the whole archive and run its main executable. The helper engine and runtime folders stay beside it. The Linux packages are built on Ubuntu 24.04. Custom workloads can run natively with their local tools installed. On Windows, the Worker can also launch a Custom workload inside WSL2.
 
 The Coordinator launcher browses for a campaign JSON, results database, shared worker registry, worker-test JSON, and an optional trusted Python policy. A policy defines `propose(campaign, trials, now, candidates)` and returns `(parameters, phase)` or `None`. Candidates are pairs of a configuration fingerprint and its parameter dictionary. Keep the policy quick and deterministic. The coordinator checks proposals against the configured space, phase, deadline, and trials already assigned. Changing the policy or qualification file requires a fresh results database. From source, run `python coordinator_app.py` or `python worker_app.py`.
 
@@ -18,7 +18,7 @@ The Worker offers **Mock** and **Custom**. A custom worker JSON supplies `adapte
 
 **Windows loopback bridge for WSL** uses a Windows helper when a Worker inside WSL NAT needs to reach the Coordinator at `http://127.0.0.1` on the same PC. Leave it off for HTTPS join codes or when WSL can already reach Windows localhost directly.
 
-**Logical CPUs** are the processors visible to the Worker, including hardware threads. **Evaluator threads per trial** sets the parallelism requested from the workload. The PPA evaluator passes this as `-j` to its tools. The operating system schedules those threads.
+**Logical CPUs** are the processors visible to the Worker, including hardware threads. **Evaluator threads per trial** sets the parallelism requested from the workload. The operating system schedules those threads.
 
 Use the Coordinator's **Settings** tab to set the listen address, TLS files, worker poll interval, lease duration, offline threshold, and retry delays. These settings apply the next time you open a campaign and are sent to workers on their next successful poll. Campaign resource limits and trial deadlines remain part of the campaign JSON.
 
@@ -31,7 +31,7 @@ python -m pip install -r requirements-build.txt
 python build_desktop.py native --feed https://YOUR-DOWNLOAD-HOST/releases.json --public-key release-public.pem
 ```
 
-Use the private repo’s **Desktop packages** workflow to build both platforms, or place the native platform folders together under `dist/`. Generate the release site with the signing key kept outside the repository:
+Use the private repoâ€™s **Desktop packages** workflow to build both platforms, or place the native platform folders together under `dist/`. Generate the release site with the signing key kept outside the repository:
 
 ```bash
 python build_desktop.py site --signing-key /path/to/release-signing.private.pem
@@ -47,7 +47,7 @@ To preview the download site locally, run `python -m http.server 8000 --bind 127
 
 ## Quick demo
 
-Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal and the PPA adapter. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.
+Install Python 3.12 or newer, with Tk support on the coordinator. Windows Python normally includes Tk. Ubuntu and Debian provide it through `python3-tk`. Git is needed for the optional journal. Run these commands from this folder. On Linux, use `python3` when `python` is unavailable.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -55,14 +55,14 @@ python -m unittest discover -s tests -v
 python app.py
 ```
 
-Open **Devices → Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
+Open **Devices â†’ Start local mock worker**, then **Start dispatch**. The mock evaluates a finite surface with a known optimum of cost 1 and latency 2. Try **View attempt and logs**, **View device**, **Trade-offs**, and **Export best**. Reopen with the same database to resume.
 
 ## Add a worker
 
 You only need the two apps. No files, tokens or certificates to copy by hand.
 
 1. **On the coordinator computer**, choose **This computer**, **Local network** (including a VPN), or **Internet** under **Worker connections**, then open the campaign. If Windows prompts for network access in Local network mode, choose **Allow**.
-2. Go to **Devices → Add device**, type a name for the worker computer and click **Create join code**, then **Copy join code**. Send the code privately: it works like a password for that one worker.
+2. Go to **Devices â†’ Add device**, type a name for the worker computer and click **Create join code**, then **Copy join code**. Send the code privately: it works like a password for that one worker.
 3. **On the worker computer**, install and open **TrialFleet Worker**. Paste the code into **Join code**, choose the workload, and click **Start worker**.
 
 The worker appears **Online** in the Devices tab within a few seconds. If the campaign has a worker test, select the device and click **Test worker**. Make one join code per computer. **Remove** a device to revoke its code; its active trials are requested again.
@@ -73,7 +73,7 @@ When the address changes, select an active device and click **Reconfigure**. Gen
 
 To permanently delete a device, first remove it, then open **Removed devices**, select it and click **Delete**. Confirm to erase its enrollment, verification and attempt evidence from the Coordinator registry and linked campaign databases. Any historical best run blocks deletion. Campaigns are linked when opened with the same worker registry. Open older campaigns with that registry before deleting, and keep linked database files accessible. Exported copies and files on the Worker computer are managed separately.
 
-For a stable address, provision a named Cloudflare Tunnel pointing to the Coordinator’s loopback HTTP port. Save `internet/managed.json` in the Coordinator’s app data folder with `{"url":"https://your-hostname","token":"your tunnel token"}`, or provide `TRIALFLEET_TUNNEL_URL` and `TRIALFLEET_TUNNEL_TOKEN` in its environment. Keep the token private. Add device inserts the stable hostname. Existing workers can switch from a temporary URL by editing Coordinator address once and retaining their credential.
+For a stable address, provision a named Cloudflare Tunnel pointing to the Coordinatorâ€™s loopback HTTP port. Save `internet/managed.json` in the Coordinatorâ€™s app data folder with `{"url":"https://your-hostname","token":"your tunnel token"}`, or provide `TRIALFLEET_TUNNEL_URL` and `TRIALFLEET_TUNNEL_TOKEN` in its environment. Keep the token private. Add device inserts the stable hostname. Existing workers can switch from a temporary URL by editing Coordinator address once and retaining their credential.
 
 For Local network mode, workers must reach the Coordinator over your LAN, VPN, or an SSH tunnel. If the suggested address is wrong, edit **Coordinator address** before creating the code.
 
@@ -86,7 +86,7 @@ When other computers are allowed, the coordinator listens on all interfaces over
 On servers, WSL2 or Codespaces without the desktop app, open **Command-line setup** in the Add device window. It shows the address, the credential to save as `device.token` (`chmod 600` on Linux) and the exact command:
 
 ```bash
-python3 worker.py --endpoint https://192.168.1.20:8765 --credential-file device.token --ca coordinator-ca.pem --adapter ppa --state "$HOME/agent-worker" --slots 1 --threads 4
+python3 worker.py --endpoint https://192.168.1.20:8765 --credential-file device.token --ca coordinator-ca.pem --state "$HOME/trialfleet-worker" --slots 1 --threads 4 --adapter-name my-workload --adapter-command python3 /path/to/evaluator.py
 ```
 
 ### Loopback and SSH
@@ -114,7 +114,7 @@ gh codespace ssh -c YOUR_CODESPACE -- -N -R 127.0.0.1:8765:127.0.0.1:8765
 The launcher's automatic certificate is enough for most teams. To use your own instead, the coordinator needs a reachable address and a certificate for the hostname that workers use. Configure firewall access for the agreed network and keep the private key on the coordinator.
 
 ```powershell
-python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
+python app.py --campaign campaigns/mock.json --db .state/mock.sqlite --bind 0.0.0.0 --port 8765 --cert coordinator.crt --key coordinator.key
 ```
 
 Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-ca.pem` for a private signing CA. Both ends require TLS for direct remote connections. A disabled worker can still upload late logs from attempts it owned. Late outcomes cannot affect rankings.
@@ -129,15 +129,15 @@ Set the worker endpoint to `https://coordinator.example:8765`. Pass `--ca team-c
 - The Worker uses its attempt spool as a durable outbox. Log and artifact uploads resume from the byte offset acknowledged by the Coordinator. Keep the same worker spool and Coordinator databases when reconnecting. An optimization evaluator can continue during a disconnect until its normal timeout. If its lease expires, a passing result that satisfies the usual validation can still win while the trial is queued or its replacement is running. The Coordinator tells the superseded Worker to stop on its next poll. Once the trial is settled, additional reports are recorded as late evidence and do not affect rankings.
 - The Coordinator accepts up to 512 MiB of logs per attempt by default. Set `log_limit_mb` in the campaign to a value from 1 to 65,536 MiB. The local Worker log is retained when the Coordinator reaches that cap. Keep enough space for the logs, artifacts, SQLite and its transaction journals.
 - **Commit verified improvements to local Git journal** records accepted improvements in a separate Git repository beside the database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes.
-- Configure automatic cleanup in the Worker JSON. It runs after the Coordinator confirms receipt of the result or late evidence. The Worker preserves logs, results, final artifacts and upload checkpoints. It retries cleanup failures and resumes unfinished cleanup after a restart. See **Connection log** in the Worker app for cleanup errors. The example PPA config targets `source/config/runs/ppa_*`. Windows inhibits automatic sleep while a trial is active. Linux requests an inhibit lock through systemd when available.
-- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
+- Configure automatic cleanup in the Worker JSON. It runs after the Coordinator confirms receipt of the result or late evidence. The Worker preserves logs, results, final artifacts and upload checkpoints. It retries cleanup failures and resumes unfinished cleanup after a restart. See **Connection log** in the Worker app for cleanup errors. Windows inhibits automatic sleep while a trial is active. Linux requests an inhibit lock through systemd when available.
+- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point.
 
 
 ## Hosting the website on Vercel
 
 The repository root holds a `vercel.json`. Vercel runs `scripts/build-site.sh`, which copies `site/`, the examples, the SDK and the benchmark charts into `public/`. It also turns the link-preview image into an absolute URL on the production domain.
 
-1. In Vercel, choose **Add New → Project** and import the `TrialFleet` repository.
+1. In Vercel, choose **Add New â†’ Project** and import the `TrialFleet` repository.
 2. Leave **Framework Preset** on *Other* and **Root Directory** at the repository root. The build settings come from `vercel.json`.
 3. Deploy. Every push to `main` redeploys the site.
 

@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,6 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from evaluate import ppa_settings
 from join import make_code, read_code, save_code
 from protocol import Client, server
 from records import export, journal
@@ -191,6 +191,7 @@ class CoordinatorTests(unittest.TestCase):
                "metrics": {"cost": 1, "latency": 2}}
         self.assertEqual(propose(campaign, [row], 1000), (row["params"], "verify"))
         self.assertEqual(frontier([(1, 2), (2, 1), (2, 2)]), [0, 1])
+        ppa_settings = runpy.run_path(str(ROOT / "examples/vlsi-ppa/evaluator.py"))["ppa_settings"]
         self.assertEqual(ppa_settings({"geometry": "compact"})["DIE_AREA"], [0, 0, 1170, 1316])
         with self.assertRaises(ValueError):
             ppa_settings({"VERILOG_FILES": "other.v"})
@@ -314,6 +315,19 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(store.outcome(fast["lease"])["status"], "pruned")
         self.assertEqual(store.poll(second, health, [fast["lease"]])["cancel"], [fast["lease"]])
         self.assertIsNone(store.poll(second, health, [])["offer"])
+
+    def test_ordered_sweep_is_adapter_independent_and_preserves_existing_database(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        sweep = campaign.pop("ordered_sweep")
+        campaign.pop("qualification")
+        campaign["adapter"] = "custom-fixture"
+        db_path = self.root / "custom.sqlite"
+        existing = Store(db_path, campaign)
+        device, token = existing.enroll("custom")
+        store = Store(db_path, campaign | {"ordered_sweep": sweep})
+        self.assertTrue(store.authenticate(device, token))
+        store.setting("paused", False)
+        self.assertEqual([trial["params"]["CLOCK_PERIOD"] for trial in store.snapshot()[0]], [20, 18, 17])
 
     def test_poll_recovers_only_authenticated_workers_latest_saved_test(self):
         campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")

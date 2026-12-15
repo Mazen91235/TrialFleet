@@ -1,0 +1,53 @@
+Set up this machine as a worker for our team's Systolic Convolution Accelerator PPA campaign. Do the setup and short checks yourself in the current environment. Reuse working installations. Ask the machine owner only for access, approval, or information you cannot discover locally.
+
+If the desktop package is available, select Custom and use examples/vlsi-ppa/worker.json. Configure local evaluator and checkout paths. On Windows set wsl_distribution to the exact installed Ubuntu distro and use Linux paths. Preserve the existing join credential and worker spool.
+
+Project and scope
+
+The team coordinator chooses configurations and sends trial leases. This machine runs the assigned evaluator and reports resource samples, logs, results, and verified artifacts. The PPA campaign minimizes reference workload time, standard-cell plus macro area, and energy. The coordinator accepts a winner only after the required verification. Install and connect only this worker. Leave the search campaign, accelerator RTL, submission files, coordinator settings, and Git history to the team.
+
+1. Find the Agent folder and inspect docs/vlsi-ppa.md, docs/operations.md, campaigns/ppa-clock-probe.json, its referenced qualification file, and examples/vlsi-ppa/evaluator.py. Use settings.revision from both the campaign and qualification as source pins and check that both commits are available. If the team gave you a different manifest, use its adapter, revisions, and limits. For the standard PPA campaign, find the Systolic-Convolution-Accelerator checkout and its docs/flow.md and course tool setup instructions. The expected remote is https://github.com/Hamza2268/Systolic-Convolution-Accelerator. If source is missing, clone or fetch the required revisions on this machine with the operator's existing authorized GitHub access. Preserve existing changes and branches. No checkout is needed when the pinned commits already exist locally.
+
+2. Identify the actual execution environment. Use native Linux, a Linux Codespace, or WSL2 on Windows for PPA. Native Windows can run the mock worker. On WSL2, execute the PPA worker with Linux Python and put its persistent state on the Linux filesystem. In Codespaces keep it in a persistent /workspaces directory. Use Python 3.12 or newer inside the execution environment. Create a local virtual environment, or reuse one dedicated to Agent, and use that environment's Python for the rest of the setup.
+
+   Linux or WSL:
+     python3 -m venv .venv
+     .venv/bin/python -m pip install -r requirements.txt
+
+   Native Windows mock:
+     py -3.12 -m venv .venv
+     .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+   On Linux, use a Python interpreter with venv support. A worker does not need Tk. If installing the desktop separately, check Tk support with python -m tkinter. The PPA toolchain and Git are installed separately from pip. GPU drivers are optional and do not gate PPA.
+
+3. For PPA, check the Linux environment for LibreLane 3.0.14, Icarus Verilog and VVP 12, Git, and the Ciel sky130A PDK revision 8afc8346a57fe1ab7934ba5a6056ea8b43078e71. Reuse the course toolchain or follow its approved installation instructions if a prerequisite is missing. Check the actual paths in this environment before setting the following values:
+
+   - AGENT_PPA_REPO points to the accelerator clone.
+   - AGENT_PDK_ROOT points to the Ciel version directory containing sky130A. The default lookup is ~/.ciel/ciel/sky130/versions/<PDK revision>.
+   - LIBRELANE_SHELL points to the course shell.nix if LibreLane is supplied by Nix and is not already on PATH. Run from a shell with Nix available.
+   - IVERILOG and VVP can point to the matching version 12 executables if the defaults select another version.
+
+   From Agent, run:
+     .venv/bin/python examples/vlsi-ppa/evaluator.py preflight <settings.revision from the campaign>
+
+   Fix missing paths or version mismatches and repeat this check. If the team requested a short real tool smoke test, use examples/vlsi-ppa/evaluator.py smoke-flow with the same revision. It stops at Verilator lint. Leave full physical-design runs to coordinator dispatch.
+
+4. Obtain the coordinator endpoint, a unique device credential from Devices > Add device, and the CA file if the team uses a private signing CA. If anything is missing, ask the coordinator operator for those items together. Request that the credential be provided in a local file through an approved private channel. Restrict that file to the machine owner (chmod 600 on Linux or a private Windows directory with restricted access). Pass only the file path to the worker. Keep the credential out of chat, command-line arguments, screenshots, logs, and Git. Use the same credential and state directory when restarting this worker.
+
+   - For a remote coordinator, use its approved https:// endpoint or a team-provided authenticated SSH tunnel. For a private CA, append --ca /path/to/team-ca.pem. Keep certificate verification enabled. Do not expose new ports or change firewall settings without approval.
+   - Use http://127.0.0.1:8765 only when the coordinator is locally reachable or an authenticated tunnel terminates there. Confirm the actual port with the team.
+   - For a Windows coordinator and WSL2 worker on the same physical machine, mirrored networking may allow direct loopback. If using WSL2 NAT with Windows interop, use the host loopback endpoint and append --windows-python /mnt/c/Python312/python.exe, replacing that example with the verified path to the host's Windows Python. This bridge is for the same PC. For a remote Codespace, use the approved tunnel or HTTPS instructions in docs/operations.md.
+
+5. Confirm the intended launch and endpoint with the coordinator operator. The clock probe blocks optimization jobs for this device until it passes qualification. If you need to check a newly issued credential separately, use the local protocol.Client to make a single poll with empty leases and a telemetry.Sampler sample advertising no adapters. Check for a successful response with no offer and no revocation. Use the approved endpoint and CA or WSL bridge options. Avoid probing with a credential that an existing worker is using.
+
+   Start the real worker once the coordinator is ready to receive it. Substitute actual paths and the approved endpoint. Use one slot and up to four threads unless the team assigns a different limit:
+
+     .venv/bin/python worker.py --endpoint <team endpoint> --credential-file <private token file> --state <persistent worker state directory> --slots 1 --threads 4 --adapter-name ppa --adapter-command python3 /absolute/path/to/TrialFleet/examples/vlsi-ppa/evaluator.py
+
+   For an isolated mock campaign, use --adapter mock and that campaign's own credential and state. If keeping the worker alive beyond this session, use an approved persistent terminal or existing process supervisor. Preserve required environment variables and use absolute paths. Use one running worker per credential and state directory.
+
+6. Verify that the device is Online in the coordinator's Devices view and publishing fresh resource samples. Ask the coordinator operator to confirm if you cannot see the desktop. Check the manifest's available RAM and free-disk floors and report any shortfall. If connection fails, distinguish a wrong endpoint or tunnel, an invalid or revoked credential, and a certificate issue. Report the device name, platform, preflight and connection status, state location, and how to restart it. If a team-side action is still needed, identify only that blocker. Do not claim the worker is online solely because the process started.
+
+For the current probe, tell the coordinator operator when this device is online so they can select it and click Test worker. Run with one slot and four threads. The coordinator assigns the 25 ns baseline specifically to this device, even while optimization dispatch is paused. It compares the verified results automatically. If it flags a failure, use the device's attempt logs and the coordinator's reported mismatch to diagnose and fix the cause, then ask the operator to rerun Test worker. Leave the baseline expectations unchanged. The coordinator's Verified status is the signal this device can accept the 20, 18 and 17 ns optimization trials.
+
+For the same machine, reuse the existing credential and state directory after a network outage, restart, or campaign switch on the same coordinator endpoint. The shared registry carries its passing qualification across campaigns that use the same baseline. For a new RTL campaign, make the new pinned commit available locally and keep the credentials. Ask the coordinator operator to select this device and click Reconnect if the updated worker is waiting in backoff, or after you fix a missing commit that blocked this campaign. If the process has stopped, restart it with the same command. Obtain a new credential only for a replacement or additional machine, or when the operator deliberately creates a new enrollment.
