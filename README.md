@@ -120,7 +120,7 @@ if __name__ == "__main__":
 |---|---|
 | [`examples/quickstart`](examples/quickstart) | The smallest complete setup: campaign, worker test, worker config and a pure-Python evaluator. |
 | [`examples/ml-pytorch`](examples/ml-pytorch) | PyTorch MLP tuning with log-scaled ranges, two objectives, a constraint, CPU and one-GPU-per-trial variants, and a model artifact. Test accuracy is reported but never optimised. |
-| [`docs/vlsi-ppa.md`](docs/vlsi-ppa.md) | Power, performance and area tuning of a systolic convolution accelerator through LibreLane on SKY130. This is the project TrialFleet was first built for. |
+| [`examples/vlsi-ppa`](examples/vlsi-ppa) | Power, performance and area tuning of a systolic convolution accelerator through LibreLane on SKY130. Includes a clock probe, a 25 ns worker test, and an example evaluator. |
 
 The full contract is in the [team setup guide](site/skills/team-setup.md). It is written so you can hand it to a coding assistant along with your repository.
 

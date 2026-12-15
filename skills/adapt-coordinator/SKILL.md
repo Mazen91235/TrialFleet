@@ -5,7 +5,7 @@ description: Adapt TrialFleet, this repository's distributed experiment optimize
 
 # Adapt a TrialFleet campaign
 
-Read [the team setup guide](../../site/skills/team-setup.md) for the campaign, worker-test and evaluator contracts. Start from the closest example: [quickstart](../../examples/quickstart/) (pure Python), [ml-pytorch](../../examples/ml-pytorch/) (GPU training with the SDK), or the [VLSI PPA campaigns](../../docs/vlsi-ppa.md). Operator details such as devices, HTTPS, resuming and releases are in [docs/operations.md](../../docs/operations.md).
+Read [the team setup guide](../../site/skills/team-setup.md) for the campaign, worker-test and evaluator contracts. Examples include [quickstart](../../examples/quickstart/) for pure Python, [ml-pytorch](../../examples/ml-pytorch/) for GPU training with the SDK, and [vlsi-ppa](../../examples/vlsi-ppa/) for chip design. Operator details such as devices, HTTPS, resuming and releases are in [docs/operations.md](../../docs/operations.md).
 
 Ask for the experiment command or entry point, what should improve and in which direction, the tuning variables and their sensible ranges, correctness checks, the compute available (CPUs, GPUs, memory per run), the budget, and where the baseline and inputs live. Infer safe defaults from the project, and reserve time for final verification.
 

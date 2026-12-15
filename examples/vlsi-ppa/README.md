@@ -1,8 +1,8 @@
-# Example: VLSI power, performance and area (PPA)
+# VLSI power, performance and area example
 
 TrialFleet began as a way to tune a systolic convolution accelerator through the OpenLane/LibreLane flow on SKY130. This is the campaign set the course team used. It is the most complete real-world example in the repository: a pinned RTL commit, worker tests that reproduce a known-good flow, a clock-period probe, then flow-knob tuning.
 
-Use `ppa-clock-probe.json`, `ppa-dev.json` and `ppa-base-p25.json` under [campaigns](../campaigns). Set up the Worker as **Custom** with the [PPA worker example](../examples/vlsi-ppa/worker.json), which runs [the example evaluator](../examples/vlsi-ppa/evaluator.py). The saved settings of workers that used the old PPA preset are migrated automatically.
+Use the [clock-probe campaign](../../campaigns/ppa-clock-probe.json), the [flow-tuning campaign](../../campaigns/ppa-dev.json), and the [25 ns worker test](../../campaigns/ppa-base-p25.json). Set up the Worker as **Custom** with [worker.json](worker.json), which runs [the example evaluator](evaluator.py). For assisted setup, use the [Worker setup prompt](initial_prompt.txt).
 
 ## Where the score comes from
 
@@ -58,12 +58,8 @@ When updating from the version that stored workers inside campaign databases, op
 
 Run one coordinator per worker registry. Before switching campaigns, pause dispatch and let active optimization trials finish and upload their results. Close the coordinator, then reopen it on the new campaign. Workers can reconnect with their existing credential files.
 
-## Monitor, resume and finish
+## Export the accelerator result
 
-- **Trials and attempts** lists completed, failed and reassigned work. Open an attempt for settings, validation evidence and its live log tail. Export a history CSV for analysis. **Trade-offs** lists nondominated, verified attempts.
-- **Devices** refreshes regularly. Open a worker to see its latest resource sample, processes, history and best verified attempt. Linux provides process-tree CPU, RSS and observed I/O through procfs or `psutil`. On Windows, install optional `psutil` for process counters. NVIDIA inventory and utilization describe the entire GPU. Per-process VRAM is shown when `nvidia-smi` exposes an allocation for a PID in the trial. Process-tree CPU uses 100% per logical core. Observed I/O may drop when child processes exit.
-- **Pause dispatch** lets in-flight evaluations finish. Workers reconnect at 30, 60, 120, 240, 480, 960 and then 1920 seconds. To skip the remaining delay for a worker that is reachable again, select it under **Devices** and click **Reconnect**. An updated, running worker checks for that request every few seconds during backoff. The request stays queued until its next normal poll. If the machine or worker process stopped, restart the worker with its existing credential and state directory. OOM failures lower slot limits and retry with fewer threads. Three successes permit a one-slot increase up to the worker's configured cap. The thresholds gate scheduling. Host or cgroup policy controls hard resource enforcement.
-- Reopen the app with the same manifest, results database and worker registry after reboot. Restart each worker with the same credential and spool. SQLite preserves campaign decisions, received logs, verified artifacts, rankings and journal state. A live worker can renew its lease if it reconnects before expiry. Work interrupted after expiry goes back to the pool and starts its flow from the beginning. To keep the coordinator reachable with the desktop closed, enable dispatch and reopen the same command with `--headless`. Arrange OS startup separately if needed.
-- **Commit verified improvements to local Git journal** records accepted improvements in a separate Git repository beside the database. Enabling it also records earlier improvements already in SQLite. Journal commits contain manifests, scores and artifact hashes. Verified archives live in the coordinator database and worker spool. The coordinator saves up to 64 MiB of log per attempt. Keep room for SQLite, exported archives and retained worker flow directories.
-- **Export best** writes an integrity-checked archive, outcome manifest and log. You can also export a verified Pareto point. For submission, unpack the approved archive in a scratch directory. Review and copy its `config/config.json` and `final/` into the accelerator's `dev` checkout. Use its `ppa.json` evidence to update results and docs. Review Git and LFS status, then commit and push with the team's intended attribution.
+For monitoring, reconnection, and resuming campaigns, see the [operations guide](../../docs/operations.md).
 
+Use **Export best** to save the verified archive, outcome manifest, and log. For the course submission, unpack the approved archive in a scratch directory. Review its `config/config.json` and `final/` before copying them into the accelerator's `dev` checkout. Use the included `ppa.json` to update the accelerator results and check Git and LFS status before committing.

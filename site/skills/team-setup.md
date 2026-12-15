@@ -11,7 +11,7 @@ Give this guide to your coding assistant together with your repository. TrialFle
 | [worker.json](../examples/quickstart/worker.json) | Worker | Declares the local adapter name and executable arguments. Select **Custom**, then browse for it. Use locally configured paths. |
 | [evaluator.py](../examples/quickstart/evaluator.py) | Worker | Implements the input and output contract below for a small example. Substitute the team's real evaluator. |
 
-For a GPU deep-learning example, see [examples/ml-pytorch](../examples/ml-pytorch/campaign.json). Python evaluators can use [trialfleet_sdk.py](../examples/trialfleet_sdk.py), which handles the contract below.
+See [ml-pytorch](../examples/ml-pytorch/campaign.json) for GPU training or [vlsi-ppa](https://github.com/Mazen91235/TrialFleet/tree/main/examples/vlsi-ppa) for chip design. Python evaluators can use [trialfleet_sdk.py](../examples/trialfleet_sdk.py), which handles the contract below.
 
 Download all four example files to one directory and replace the placeholder script path in `worker.json` with the absolute local path to the evaluator before opening the Worker. Use the full path to Python as the first argument if it is unavailable on PATH. The adapter name in the worker config must equal `adapter` in the campaign. Every worker must have its own approved command, inputs and toolchain installed locally. The coordinator sends request data through leases. Configure and approve executable commands on each worker.
 
@@ -46,7 +46,7 @@ Include at least one pass/fail check. Checks are combined with AND:
 - `result_fields` compares top-level result fields, such as a toolchain identity or an expected test summary.
 - A pass requires `status: "passed"` and `validated: true`. Qualification requires an integrity-checked artifact unless the test explicitly sets `require_artifact: false`.
 
-Start just the selected worker, click **Test worker**, and inspect its logs and comparison. Test an intentionally failing fixture before enabling optimization. Keep a new team project’s tests separate from the bundled VLSI PPA fixtures.
+Start just the selected worker, click **Test worker**, and inspect its logs and comparison. Test an intentionally failing fixture before enabling optimization.
 
 ## Evaluator contract
 
