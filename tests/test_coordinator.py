@@ -13,11 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from evaluate import ppa_settings
+from join import make_code, read_code, save_code
 from protocol import Client, server
 from records import export, journal
 from search import frontier, load_campaign, propose
 from store import Store
-from worker import Worker
+from worker import Worker, write
 
 ROOT = Path(__file__).resolve().parents[1]
 HEALTH = {"adapters": ["mock"], "limit": 2, "threads": 4,
@@ -379,7 +380,120 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(b.snapshot()[1][0]["qualification"]["status"], "untested")
 
 
+    def test_delete_removed_worker_checks_linked_campaign_bests_and_purges_evidence(self):
+        registry = self.root / "workers.sqlite"
+        store = Store(self.root / "current.sqlite", self.campaign, workers_path=registry)
+        previous = Store(self.root / "previous.sqlite", self.campaign, workers_path=registry)
+        obsolete, obsolete_token = store.enroll("obsolete")
+        champion, _ = store.enroll("champion")
+        successor, _ = store.enroll("successor")
+        previous.setting("paused", False)
+
+        def finish(worker, result):
+            lease = previous.poll(worker, HEALTH, [])["offer"]["lease"]
+            previous.upload(worker, lease, "log", 0, b"run log")
+            evidence = b"artifact"
+            previous.upload(worker, lease, "artifact", 0, evidence)
+            previous.finish(worker, lease, dict(result, artifact_sha=hashlib.sha256(evidence).hexdigest()))
+            return lease
+
+        failed = finish(obsolete, {"status": "environment", "reason": "machine missing dependencies"})
+
+        def successful(value):
+            return {"status": "passed", "validated": True, "metrics": {"cost": value, "latency": value}}
+
+        best = finish(champion, successful(3))
+        latest = finish(successor, successful(1))
+        self.assertEqual(previous.snapshot()[3]["attempt"], latest)
+        with self.assertRaisesRegex(ValueError, "removed device"):
+            store.delete_device(successor)
+        store.remove(champion)
+        with self.assertRaisesRegex(ValueError, "best run"):
+            store.delete_device(champion)
+        self.assertIsNotNone(previous.outcome(best))
+
+        store.remove(obsolete)
+        store.delete_device(obsolete)
+        self.assertFalse(store.authenticate(obsolete, obsolete_token, enabled=False))
+        self.assertNotIn(obsolete, {row["id"] for row in previous.snapshot()[1]})
+        with self.assertRaisesRegex(ValueError, "Unknown attempt"):
+            previous.outcome(failed)
+        self.assertEqual(previous.attempt_events(failed), [])
+        evidence = io.BytesIO()
+        previous.evidence(failed, "log", evidence)
+        self.assertEqual(evidence.getvalue(), b"")
+        self.assertIsNotNone(previous.outcome(best))
+        self.assertIsNotNone(previous.outcome(latest))
+
+    def test_delete_removed_worker_erases_qualification_and_refuses_missing_campaign(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        registry = self.root / "workers.sqlite"
+        closed = self.root / "closed.sqlite"
+        Store(closed, campaign, workers_path=registry)
+        store = Store(self.root / "current.sqlite", campaign, workers_path=registry)
+        device, _ = store.enroll("obsolete")
+        store.verify_worker(device)
+        store.remove(device)
+        moved = closed.rename(closed.with_suffix(".moved"))
+        with self.assertRaisesRegex(ValueError, "Cannot open linked campaign"):
+            store.delete_device(device)
+        self.assertEqual(store.snapshot()[1][0]["qualification"]["status"], "passed")
+        moved.rename(closed)
+        store.delete_device(device)
+        self.assertEqual((store.snapshot()[0], store.snapshot()[1]), ([], []))
+
+
 class IntegrationTests(unittest.TestCase):
+    def test_reconfigured_worker_replays_queued_evidence_at_new_address(self):
+        campaign = load_campaign(ROOT / "campaigns/mock.json")
+        campaign["qualification"] = {"params": {}, "require_artifact": False}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            registry = root / "workers.sqlite"
+            store = Store(root / "campaign.sqlite", campaign, workers_path=registry)
+            device, token = store.enroll("returning worker")
+            old_credential = f"{device}.{token}"
+            store.verify_worker(device)
+            store.setting("paused", False)
+            health = dict(HEALTH, cpus=4, memory_free_mb=4096, disk_free_mb=4096)
+            request = store.poll(device, health, [])["offer"]
+            lease = request["lease"]
+            folder = root / "spool" / lease
+            folder.mkdir(parents=True)
+            (folder / "output.log").write_bytes(b"complete log")
+            write(folder / "request.json", request)
+            write(folder / "log-offset.json", 8)
+            write(folder / "result.json", {"status": "failed", "reason": "test evidence"})
+            store.upload(device, lease, "log", 0, b"complete")
+            credential, _ = save_code(read_code(make_code("http://127.0.0.1:9", old_credential)),
+                                      root / "connection")
+
+            with server(store, port=0) as api:
+                listener = threading.Thread(target=api.serve_forever, daemon=True)
+                listener.start()
+                try:
+                    endpoint = f"http://127.0.0.1:{api.server_port}"
+                    new = read_code(make_code(endpoint, f"{device}.{store.reconfigure_device(device)}"))
+                    self.assertEqual(new["device"], device)
+                    new_file, _ = save_code(new, credential.parent)
+                    self.assertEqual(credential, new_file)
+                    old = Client(endpoint, old_credential)
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        old.call("poll", health=health, leases=[lease])
+                    self.assertEqual(rejected.exception.code, 401)
+                    client = Client(new["endpoint"], new_file.read_text().strip())
+                    reply = client.call("poll", health=health, leases=[lease])
+                    self.assertTrue(reply["verified"])
+                    self.assertNotIn(lease, reply["cancel"])
+                    Worker(client, folder.parent, {"mock": []}).report(folder)
+                    self.assertTrue(json.loads((folder / "ack.json").read_text())["accepted"])
+                    evidence = io.BytesIO()
+                    store.evidence(lease, "log", evidence)
+                    self.assertEqual(evidence.getvalue(), b"complete log")
+                finally:
+                    api.shutdown()
+                    listener.join(timeout=3)
+
     def test_reconnect_button_request_interrupts_backoff_for_only_the_selected_worker(self):
         class InitiallyOffline(Client):
             def __init__(self, *args):

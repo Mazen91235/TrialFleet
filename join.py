@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import socket
+import tempfile
 import urllib.parse
 import zlib
 from pathlib import Path
@@ -49,9 +50,15 @@ def save_code(record, folder):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     credential = folder / "device.token"
-    credential.unlink(missing_ok=True)
-    with os.fdopen(os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-        file.write(record["credential"] + "\n")
+    fd, temporary = tempfile.mkstemp(dir=folder, prefix=".device-token-")
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(record["credential"] + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, credential)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     ca = folder / "coordinator-ca.pem"
     if record["ca"]:
         ca.write_text(record["ca"], encoding="ascii")

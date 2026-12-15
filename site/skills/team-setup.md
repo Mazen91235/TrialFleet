@@ -30,6 +30,8 @@ Download all four example files to one directory and replace the placeholder scr
 
 Use a new results database when the campaign definition or policy changes. Reuse the same worker registry for stable enrollments and credentials. A device's passing test is reusable when the adapter and qualification specification are identical, even when the optimization project's pinned revision changes.
 
+If the Coordinator address changes, select the existing device and use **Reconfigure** to issue a new join code. Apply it on the same Worker with the same data folder so it can resume sending queued evidence. **Removed devices → Delete** permanently erases Coordinator evidence from linked campaigns and refuses to delete a device that produced any historical best run.
+
 ## Worker-test structure
 
 Choose a fixture with a known answer and genuine coverage of the worker environment. `params` and `settings` become the qualification request. `threads`, `timeout_seconds`, `memory_mb`, `disk_mb`, and `gpu_memory_mb` can specify resources independently of the optimization jobs. Qualification runs in the `verify` phase with `qualification: true` in the request.

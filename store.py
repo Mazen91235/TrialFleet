@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS devices (
     slots INTEGER NOT NULL DEFAULT 1, streak INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reconnect_requests (
     device TEXT PRIMARY KEY REFERENCES devices(id));
+CREATE TABLE IF NOT EXISTS campaign_databases (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS trials (
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, params TEXT NOT NULL,
     phase TEXT NOT NULL, status TEXT NOT NULL, metrics TEXT, result TEXT);
@@ -94,6 +95,8 @@ class Store:
             db.execute("INSERT OR IGNORE INTO settings VALUES ('campaign', ?)", (key,))
             db.execute("INSERT OR IGNORE INTO settings VALUES ('paused', '1')")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('journal', '0')")
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('attempt_limit', ?)",
+                       (str(campaign.get("attempts", 4)),))
             for schema in {"main", self.registry}:
                 if "baseline" not in {row["name"] for row in db.execute(f"PRAGMA {schema}.table_info(qualifications)")}:
                     db.execute(f"ALTER TABLE {schema}.qualifications ADD COLUMN baseline TEXT NOT NULL DEFAULT ''")
@@ -103,10 +106,12 @@ class Store:
                            (self.baseline, encode(spec)))
             if self.workers_path:
                 self.import_workers(db)
+                db.execute("INSERT OR IGNORE INTO workers.campaign_databases VALUES (?)",
+                           (str(self.path.resolve()),))
 
     @contextlib.contextmanager
     def connect(self):
-        with contextlib.closing(sqlite3.connect(self.path, timeout=15)) as db:
+        with contextlib.closing(sqlite3.connect(self.path, timeout=15, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             if self.workers_path:
@@ -179,6 +184,15 @@ class Store:
             row = db.execute(f"SELECT secret,enabled FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
         return bool(row and (row["enabled"] or not enabled) and
                     secrets.compare_digest(row["secret"], fingerprint(token)))
+
+    def reconfigure_device(self, device):
+        token = secrets.token_urlsafe(32)
+        with self.transaction() as db:
+            changed = db.execute(f"""UPDATE {self.registry}.devices SET secret=?, seen=NULL
+                                     WHERE id=? AND enabled=1""", (fingerprint(token), device))
+            if not changed.rowcount:
+                raise ValueError("Select an active device to reconfigure.")
+        return token
 
     def latest_qualification(self, db, device):
         schema = self.registry
@@ -323,6 +337,92 @@ class Store:
     def remove(self, device):
         with self.transaction() as db:
             self.disable(db, device, "device removed")
+
+    def delete_device(self, device):
+        """Permanently remove a disabled device and its evidence across linked campaigns."""
+        with self.connect() as db, db:
+            schemas = list(dict.fromkeys(("main", self.registry)))
+
+            def campaign_paths():
+                return {Path(row[0]) for row in db.execute(
+                    f"SELECT path FROM {self.registry}.campaign_databases")} - {self.path.resolve()}
+
+            paths = campaign_paths()
+            if len(paths) + len(schemas) - 1 > db.getlimit(sqlite3.SQLITE_LIMIT_ATTACHED):
+                raise ValueError("Too many linked campaign databases for one safe deletion.")
+            for index, path in enumerate(sorted(paths)):
+                schema = f"campaign_{index}"
+                try:
+                    db.execute(f"ATTACH DATABASE ? AS {schema}", (path.as_uri() + "?mode=rw",))
+                    if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+                        raise ValueError(f"Open this linked campaign with its worker registry first: {path}")
+                except sqlite3.Error as exc:
+                    raise ValueError(f"Cannot open linked campaign database: {path}") from exc
+                schemas.append(schema)
+            db.execute("BEGIN IMMEDIATE")
+            if campaign_paths() != paths:
+                raise ValueError("Linked campaign databases changed. Try the deletion again.")
+            row = db.execute(f"SELECT enabled FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
+            if (row and row["enabled"]) or (not row and not db.execute(
+                    "SELECT 1 FROM main.devices WHERE id=?", (device,)).fetchone()):
+                raise ValueError("Select a removed device to delete.")
+            for schema in schemas:
+                if db.execute(f"""SELECT 1 FROM {schema}.best_events b JOIN {schema}.attempts a
+                                   ON a.id=b.attempt WHERE a.device=? LIMIT 1""", (device,)).fetchone():
+                    raise ValueError("This device produced a best run and cannot be deleted.")
+            for schema in schemas:
+                self.delete_device_evidence(db, schema, device)
+
+    def delete_device_evidence(self, db, schema, device):
+        # Keep campaign candidates and attempts made by the other devices.
+        affected = db.execute(f"""SELECT t.id, t.result,
+                                  (SELECT a.device FROM {schema}.attempts a WHERE a.trial=t.id
+                                   ORDER BY a.rowid DESC LIMIT 1) AS latest_device,
+                                  EXISTS (SELECT 1 FROM {schema}.attempts a
+                                          WHERE a.trial=t.id AND a.device=? AND a.result=t.result) AS owns_result
+                                  FROM {schema}.trials t WHERE t.id IN
+                                  (SELECT trial FROM {schema}.attempts WHERE device=?)
+                                  OR json_extract(t.result, '$.source_attempt') IN
+                                  (SELECT id FROM {schema}.attempts WHERE device=?)""",
+                              (device, device, device)).fetchall()
+        pruned = {row["id"] for row in affected if db.execute(f"""SELECT 1 FROM {schema}.attempts
+                   WHERE id=json_extract(?, '$.source_attempt') AND device=?""",
+                   (row["result"], device)).fetchone()}
+        tests = db.execute(f"SELECT trial FROM {schema}.qualifications WHERE device=?", (device,)).fetchall()
+        for table in ("chunks", "events"):
+            db.execute(f"""DELETE FROM {schema}.{table} WHERE attempt IN
+                           (SELECT id FROM {schema}.attempts WHERE device=?)""", (device,))
+        db.execute(f"UPDATE {schema}.attempts SET result=NULL WHERE json_extract(result, '$.source_attempt') IN "
+                   f"(SELECT id FROM {schema}.attempts WHERE device=?)", (device,))
+        db.execute(f"DELETE FROM {schema}.attempts WHERE device=?", (device,))
+        db.execute(f"DELETE FROM {schema}.qualifications WHERE device=?", (device,))
+        db.executemany(f"DELETE FROM {schema}.trials WHERE id=?", tests)
+        limit = db.execute(f"SELECT value FROM {schema}.settings WHERE name='attempt_limit'").fetchone()
+        limit = int(limit[0]) if limit else 4
+        for row in affected:
+            trial = row["id"]
+            if row["latest_device"] != device and not row["owns_result"] and trial not in pruned:
+                continue
+            remaining = db.execute(f"""SELECT status,result FROM {schema}.attempts WHERE trial=?
+                                       ORDER BY rowid DESC""", (trial,)).fetchall()
+            latest = remaining[0] if remaining else None
+            result = latest["result"] if latest else None
+            metrics = None
+            if latest and latest["status"] == "passed":
+                status = "passed"
+                metrics = encode(json.loads(result)["metrics"])
+            elif latest and latest["status"] == "running":
+                status = "running"
+            elif (not latest or trial in pruned or
+                  (latest["status"] in {"expired", "revoked", "oom", "interrupted", "environment"}
+                   and len(remaining) < limit)):
+                status, result = "queued", None
+            else:
+                status = "failed"
+            db.execute(f"UPDATE {schema}.trials SET status=?,metrics=?,result=? WHERE id=?",
+                       (status, metrics, result, trial))
+        db.execute(f"DELETE FROM {schema}.reconnect_requests WHERE device=?", (device,))
+        db.execute(f"DELETE FROM {schema}.devices WHERE id=?", (device,))
 
     def disable(self, db, device, reason):
         schema = self.registry
