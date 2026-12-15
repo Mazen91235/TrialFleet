@@ -21,6 +21,8 @@ def dark_theme(window):
     window.configure(bg=navy)
     style = ttk.Style(window)
     style.theme_use("clam")
+    # Keep keyboard navigation and the keyboard focus ring. Pointer presses do not take focus.
+    window.tk.call("bind", "TButton", "<ButtonPress-1>", "%W instate !disabled {%W state pressed}")
     style.configure(".", background=navy, foreground=ink, bordercolor=border, font=font(),
                     lightcolor=border, darkcolor=border, focuscolor=accent, troughcolor=field)
     style.configure("TFrame", background=navy)
