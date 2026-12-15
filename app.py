@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import queue
 import runpy
 import subprocess
@@ -20,7 +21,7 @@ from desktop_runtime import hidden_window, spawn_child, stop_child, worker_comma
 from records import export, journal
 from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
-from join import make_code, self_signed_pem, worker_endpoint
+from join import make_code, read_code, self_signed_pem, worker_endpoint
 from search import fingerprint, frontier, load_campaign, score, vector
 from store import Store
 from worker import locked
@@ -340,8 +341,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             try:
                 data = store.outcome(lease)
                 events = store.attempt_events(lease)
-            except ValueError as exc:
-                title.set(str(exc))
+            except ValueError:
+                dialog.destroy()
                 return
             key = json.dumps([data, events], sort_keys=True, default=str)
             if key != latest.get("key"):
@@ -382,7 +383,10 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         def draw():
             if not dialog.winfo_exists():
                 return
-            machine = model["devices"].get(device, {})
+            machine = model["devices"].get(device)
+            if not machine:
+                dialog.destroy()
+                return
             seen = machine.get("seen")
             online = bool(machine.get("enabled") and seen and time.time() - seen < store.offline_seconds)
             health = machine.get("health", {})
@@ -407,18 +411,23 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         draw()
         return dialog
 
-    def device_dialog():
+    def device_dialog(device=None):
         dialog = tk.Toplevel(window, bg=navy)
-        dialog.title("Add a worker")
+        title = "Reconfigure device" if device else "Add a worker"
+        dialog.title(title)
         size_window(dialog, (720, 560), (540, 420))
         panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill="both", expand=True)
         remote = bool(args.cert) or tunnel is not None
-        ttk.Label(panel, text="Add a worker in 3 steps", style="Title.TLabel").pack(anchor="w")
-        steps = ("1.  Install TrialFleet Worker on the computer that will run trials.\n"
+        ttk.Label(panel, text=title if device else "Add a worker in 3 steps",
+                  style="Title.TLabel").pack(anchor="w")
+        steps = ("Generate a join code with the current Coordinator address. On the same Worker, "
+                 "paste it into Join code and start the Worker with its existing data folder."
+                 if device else
+                 "1.  Install TrialFleet Worker on the computer that will run trials.\n"
                  "2.  Name that computer below and click Create join code.\n"
                  "3.  In the Worker app, paste the code into Join code and click Start worker.")
-        ttk.Label(panel, text=steps, justify="left").pack(anchor="w", pady=(8, 10))
+        ttk.Label(panel, text=steps, justify="left", wraplength=620).pack(anchor="w", pady=(8, 10))
         if not remote:
             ttk.Label(panel, wraplength=660, style="Muted.TLabel", text=(
                 "To connect workers on another computer, reopen the campaign with Local network or Internet "
@@ -427,10 +436,10 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         form = ttk.Frame(panel)
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
-        name = tk.StringVar()
+        name = tk.StringVar(value=model["devices"][device]["name"] if device else "")
         address = tk.StringVar(value="" if tunnel else worker_endpoint(args.bind, args.port, args.cert))
         ttk.Label(form, text="Worker name").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
-        entry = ttk.Entry(form, textvariable=name)
+        entry = ttk.Entry(form, textvariable=name, state="readonly" if device else "normal")
         entry.grid(row=0, column=1, sticky="ew", pady=4)
         entry.focus_set()
         ttk.Label(form, text="Coordinator address").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
@@ -458,9 +467,25 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             if not name.get().strip():
                 messagebox.showinfo("Add a worker", "Enter a name for the worker computer.", parent=dialog)
                 return
-            device, token = store.enroll(name.get())
-            secret["credential"] = f"{device}.{token}"
-            code = make_code(address.get().strip(), secret["credential"], self_signed_pem(args.cert))
+            endpoint = address.get().strip()
+            try:
+                ca = self_signed_pem(args.cert)
+                read_code(make_code(endpoint, "preview.preview", ca))
+            except (OSError, ValueError):
+                messagebox.showerror(title, "Check the Coordinator address and certificate.", parent=dialog)
+                return
+            if device and not messagebox.askyesno(
+                    title, f"Generate a new join code for {name.get()}? Its previous code will stop working "
+                    "immediately. Apply the new code after the Worker has finished any active work.",
+                    icon="warning", default="no", parent=dialog):
+                return
+            try:
+                enrolled, token = (device, store.reconfigure_device(device)) if device else store.enroll(name.get())
+            except (sqlite3.Error, ValueError) as exc:
+                messagebox.showerror(title, str(exc), parent=dialog)
+                return
+            secret["credential"] = f"{enrolled}.{token}"
+            code = make_code(endpoint, secret["credential"], ca)
             output.configure(state="normal")
             output.insert("end", code)
             output.configure(state="disabled")
@@ -470,13 +495,16 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             button.configure(state="disabled")
             set_status(f"Created a join code for {name.get().strip()}. It appears online once its worker starts.")
 
-        button = ttk.Button(panel, text="Create join code", command=add, style="Primary.TButton")
+        button = ttk.Button(panel, text="Generate new join code" if device else "Create join code",
+                            command=add, style="Primary.TButton")
         button.pack(anchor="w", pady=(10, 0))
         if tunnel:
             tunnel_note = ttk.Label(panel, wraplength=660, style="Muted.TLabel")
             tunnel_note.pack(anchor="w")
 
             def refresh_endpoint():
+                if secret:
+                    return
                 available = tunnel.endpoint
                 address.set(available or "")
                 button.configure(state="normal" if available else "disabled")
@@ -509,7 +537,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             ca = " --ca coordinator-ca.pem" if args.cert and self_signed_pem(args.cert) else ""
             instructions.configure(state="normal")
             instructions.delete("1.0", "end")
-            instructions.insert("1.0", SETUP + "\n\nCredential (after Create join code):\n" +
+            instructions.insert("1.0", SETUP + "\n\nCredential (after generating a join code):\n" +
                                 secret.get("credential", "(create a join code first)") +
                                 "\n\npython worker.py --endpoint " + address.get().strip() +
                                 f" --credential-file device.token{ca} --adapter {store.campaign['adapter']} "
@@ -532,6 +560,33 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                                parent=window):
             store.remove(device)
             set_status(f"Removed {label}. Its attempt history is available.")
+
+    def reconfigure_device():
+        device = selected(device_view)
+        if not device:
+            set_status("Select a device to reconfigure.")
+            return
+        device_dialog(device)
+
+    def delete_device():
+        device = selected(device_view)
+        if not show_removed.get() or not device:
+            set_status("Select a removed device to delete.")
+            return
+        name = model["devices"][device]["name"]
+        if not messagebox.askyesno(
+                "Delete removed device", f"Permanently delete {name}, including its Coordinator history, "
+                "logs, results and artifacts from linked campaigns? A device that produced a best run is protected. "
+                "Open older campaigns with this worker registry before deleting.",
+                icon="warning", default="no", parent=window):
+            return
+        try:
+            store.delete_device(device)
+        except (sqlite3.Error, ValueError) as exc:
+            messagebox.showerror("Delete removed device", str(exc), parent=window)
+            return
+        set_status(f"Deleted {name}.")
+        refresh(reschedule=False)
 
     def reconnect_device():
         device = selected(device_view)
@@ -624,17 +679,33 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     ttk.Button(tools, text="View attempt and logs", command=show_attempt).pack(side="left")
     ttk.Button(tools, text="Export history CSV", command=export_csv).pack(side="left", padx=6)
     ttk.Button(tools, text="Export selected", command=lambda: export_result(selected(history_view))).pack(side="left")
-    ttk.Button(device_tools, text="Add device", command=device_dialog).pack(side="left")
+    active_tools = ttk.Frame(device_tools)
+    active_tools.pack(side="left")
+    ttk.Button(active_tools, text="Add device", command=device_dialog).pack(side="left")
     if has_qualification:
-        ttk.Button(device_tools, text="Test worker", command=test_worker, style="Primary.TButton").pack(
+        ttk.Button(active_tools, text="Test worker", command=test_worker, style="Primary.TButton").pack(
             side="left", padx=(6, 0))
-        ttk.Button(device_tools, text="Verify worker", command=verify_worker).pack(side="left", padx=(6, 0))
-    ttk.Button(device_tools, text="View device", command=show_device).pack(side="left", padx=6)
-    ttk.Button(device_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=(0, 6))
-    ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
+        ttk.Button(active_tools, text="Verify worker", command=verify_worker).pack(side="left", padx=(6, 0))
+    ttk.Button(active_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=6)
+    ttk.Button(active_tools, text="Reconfigure", command=reconfigure_device).pack(side="left", padx=(0, 6))
+    ttk.Button(active_tools, text="Remove device", command=remove_device).pack(side="left")
+    view_button = ttk.Button(device_tools, text="View device", command=show_device)
+    view_button.pack(side="left", padx=6)
     show_removed = tk.BooleanVar(value=False)
-    ttk.Checkbutton(device_tools, text="Removed devices", variable=show_removed,
-                    command=lambda: refresh()).pack(side="left", padx=8)
+    delete_button = ttk.Button(device_tools, text="Delete", command=delete_device)
+
+    def switch_devices():
+        if show_removed.get():
+            active_tools.pack_forget()
+            delete_button.pack(side="left", padx=(0, 6), before=removed_toggle)
+        else:
+            delete_button.pack_forget()
+            active_tools.pack(side="left", before=view_button)
+        refresh(reschedule=False)
+
+    removed_toggle = ttk.Checkbutton(device_tools, text="Removed devices", variable=show_removed,
+                                     command=switch_devices)
+    removed_toggle.pack(side="left", padx=8)
     local_process = [None]
     local_stop = [None]
     if store.campaign["adapter"] == "mock":
@@ -655,7 +726,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for key in set(widget.get_children()) - rows.keys():
             widget.delete(key)
 
-    def refresh():
+    def refresh(reschedule=True):
         trials, machines, attempts, best = store.snapshot()
         model.update(trials={r["id"]: r for r in trials}, devices={r["id"]: r for r in machines},
                      attempts={r["id"]: r for r in attempts}, best=best)
@@ -760,7 +831,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for messages in (errors, notifications):
             while not messages.empty():
                 set_status(messages.get_nowait())
-        window.after(1800, refresh)
+        if reschedule:
+            window.after(1800, refresh)
 
     demo = store.campaign["adapter"] == "mock"
     name = campaign_label(args.campaign)
@@ -805,7 +877,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             + ("- **Test worker** runs a known case first, so broken setups never pollute results.\n"
                if has_qualification else "")
             + "- **View device** (or double-click a row) shows its hardware, history and best trial.\n"
-            "- **Reconnect** skips a worker's retry wait; **Remove device** revokes its code.")),
+            "- **Reconnect** skips a worker's retry wait. **Reconfigure** gives the same device a new join code.\n"
+            "- **Remove device** disables a device. Open **Removed devices** to review or delete its history.")),
         Step(section="Workers", title="Your fleet at a glance", before=lambda: notebooks.select(devices),
              target=lambda: device_view, side="above", body=(
             "Every enrolled computer with its state (Online, Offline, Busy), free CPU, memory, disk and GPU, "
@@ -869,6 +942,11 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         if model["devices"]:
             device_view.selection_set(next(iter(model["devices"])))
             opened.append(show_device())
+        enrolled = next((device for device, row in model["devices"].items() if row["enabled"]), None)
+        if enrolled:
+            reconfigure = device_dialog(enrolled)
+            assert reconfigure.title() == "Reconfigure device"
+            opened.append(reconfigure)
 
         def descendants(widget):
             for child in widget.winfo_children():
@@ -880,12 +958,16 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         assert style.lookup("Treeview", "background") == field
         assert style.lookup("Treeview", "foreground", ["selected"]) == "#ffffff"
         assert style.lookup("TEntry", "fieldbackground") == field
-        assert any(isinstance(child, ttk.Button) and child.cget("text") == "Reconnect"
-                   for child in device_tools.winfo_children())
+        assert {"Reconnect", "Reconfigure"} <= {child.cget("text") for child in active_tools.winfo_children()}
+        assert not delete_button.winfo_manager()
+        removed_toggle.invoke()
+        assert delete_button.winfo_manager() and not active_tools.winfo_manager()
+        removed_toggle.invoke()
+        assert active_tools.winfo_manager() and not delete_button.winfo_manager()
         if has_qualification:
             assert "Qualification" in device_view["columns"]
             assert any(isinstance(child, ttk.Button) and child.cget("text") == "Test worker"
-                       for child in device_tools.winfo_children())
+                       for child in active_tools.winfo_children())
         for box in [child for parent in opened for child in descendants(parent) if isinstance(child, tk.Text)]:
             assert box.cget("background") == field and box.cget("foreground") == ink
         control.invoke()
