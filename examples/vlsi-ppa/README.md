@@ -2,13 +2,30 @@
 
 TrialFleet began as a way to tune a systolic convolution accelerator through the OpenLane/LibreLane flow on SKY130. This is the campaign set the course team used. It is the most complete real-world example in the repository: a pinned RTL commit, worker tests that reproduce a known-good flow, a clock-period probe, then flow-knob tuning.
 
-Use the [clock-probe campaign](../../campaigns/ppa-clock-probe.json), the [flow-tuning campaign](../../campaigns/ppa-dev.json), and the [25 ns worker test](../../campaigns/ppa-base-p25.json). Set up the Worker as **Custom** with [worker.json](worker.json), which runs [the example evaluator](evaluator.py). For assisted setup, use the [Worker setup prompt](initial_prompt.txt).
+Use the [clock-probe campaign](../../campaigns/ppa-clock-probe.json), the [17 ns flow-tuning campaign](../../campaigns/ppa-flow-17ns.json), and the [25 ns worker test](../../campaigns/ppa-base-p25.json). Set up the Worker as **Custom** with [worker.json](worker.json), which runs [the example evaluator](evaluator.py). For assisted setup, use the [Worker setup prompt](initial_prompt.txt).
+
+### Worker JSON in practice
+
+Both worker files are templates. Fill in two things: the evaluator path (`.../Agent/examples/vlsi-ppa/evaluator.py`) and `AGENT_PPA_REPO`, the accelerator clone. In [worker-wsl.json](worker-wsl.json), also set `wsl_distribution` to the exact name `wsl -l` shows. The Worker starts the evaluator through a WSL login shell, so a multi-user Nix install is already on `PATH`. With a standard course install that is all you need. Preflight passed with only those two settings on a Windows + WSL machine.
+
+Add these to `env` only if your install differs:
+
+- `AGENT_PDK_ROOT` when the PDK is not in `~/.ciel/ciel/sky130/versions/<revision>`.
+- `LIBRELANE_SHELL` when LibreLane's `shell.nix` is not `~/librelane/shell.nix`.
+- `IVERILOG` / `VVP` when the first Icarus found is not version 12.
+- `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=safe.directory` and `GIT_CONFIG_VALUE_0=<clone path>` when the clone sits on `/mnt/c` and Git reports "dubious ownership".
+
+Each clone must contain the pinned commit. Check it with `git cat-file -e <revision>^{commit}`, then run the preflight shown below before you click **Test worker**.
 
 ## Where the score comes from
 
 For this design, `time = cycles Ã— (clock period âˆ’ slack)`, and `energy = power Ã— time`. Area counts standard-cell instances; the SRAM macros are fixed. The biggest wins therefore come from RTL changes that cut cycles. Next comes the tightest clock period that closes timing. Flow knobs come last. A practical loop has three levels: generate RTL variants (by hand or with an LLM agent), pin one campaign per promising commit, probe the clock, then tune the flow with TPE.
 
 In the coordinator app the headline card reads **Combined vs baseline**. Time, area and energy have equal weights and each is divided by its baseline value, so the combined score is 1.0 at the 25 ns baseline. "12.0% better" means the best trial's average of the three ratios is 0.88. The **Trade-offs** tab lists every trial that no other trial beats on all three metrics at once.
+
+### Why the flow campaign holds 17 ns
+
+The reported power is measured at the target clock. Across runs it scales almost exactly with 1/period: 19.50 mW at 25 ns and 28.66 mW at 17 ns. Energy is power × cycles × effective period, so a tighter target raises energy unless the effective period falls enough to pay for it. With the score's weights, each 1 ns cut in the target has to cut the effective period by about 0.45 ns to break even. The probe measured about 0.43 ns per ns (17.39, 13.69 and 12.40 ns effective at 25, 20 and 17 ns). Going below 17 ns is therefore close to neutral, and the flow campaign holds the clock fixed and tunes placement, synthesis and routing instead. The 17 ns point is the fastest verified clock. It is not a proven limit: setup slack was still 4.6 ns.
 
 ## Prepare the accelerator campaign
 
@@ -49,6 +66,14 @@ python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-pr
 3. Select **Start dispatch** when ready. Only workers marked **Verified** can receive optimization jobs. The enrolled credential and its verification are saved in the shared worker registry. A replacement machine needs its own enrollment and test. Use **Test worker** if you intentionally want to requalify an existing machine after a tool change. A new test blocks new optimization jobs for that worker until it passes. Qualification evidence is available in attempt history and separate from the optimization budget and winner.
 
 ## Switch campaigns with the same workers
+
+For the first flow-tuning round, open the [17 ns flow campaign](../../campaigns/ppa-flow-17ns.json) with a fresh results database such as `.state/ppa-flow-17ns.sqlite`. Use the same Worker registry and qualification test. The seeds reproduce the 17 ns control and vary placement density, synthesis strategy, global routing adjustment, or repair wire length one at a time. Later trials can combine those settings within the 12-trial budget. The dashboard compares results with the measured 17 ns control while retaining the original objective scales for ranking.
+
+```powershell
+python app.py --campaign campaigns/ppa-flow-17ns.json --db .state/ppa-flow-17ns.sqlite --workers-db .state/workers.sqlite
+```
+
+The same [native Worker JSON](worker.json) works for clock probing and flow tuning. On Windows use the [WSL Worker template](worker-wsl.json) with your actual distro name and Linux paths. Each Worker must be able to read the pinned accelerator commit and the 25 ns qualification commit from its local checkout.
 
 The coordinator defaults to the shared registry `.state/workers.sqlite`. Keep that file and the coordinator endpoint the same when you change `--campaign` and `--db`. Existing device tokens, worker state directories, and passing tests carry over. Use `--workers-db PATH` if you keep the registry elsewhere. The campaign database holds its own optimization trials, lease history, artifacts, and rankings.
 

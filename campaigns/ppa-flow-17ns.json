@@ -1,0 +1,38 @@
+{
+  "adapter": "ppa",
+  "settings": {"revision": "e88f905088d6398b7e7e3e898a2dea737873b1ca"},
+  "qualification": "ppa-base-p25.json",
+  "space": {
+    "CLOCK_PERIOD": [17],
+    "PL_TARGET_DENSITY_PCT": [45, 50, 55],
+    "SYNTH_STRATEGY": ["default", "AREA 1", "DELAY 0"],
+    "GRT_ADJUSTMENT": [0.2, 0.3, 0.4],
+    "DESIGN_REPAIR_MAX_WIRE_LENGTH": [450, 600, 750]
+  },
+  "seeds": [
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 50, "SYNTH_STRATEGY": "default", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 45, "SYNTH_STRATEGY": "default", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 55, "SYNTH_STRATEGY": "default", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 50, "SYNTH_STRATEGY": "AREA 1", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 50, "SYNTH_STRATEGY": "DELAY 0", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 50, "SYNTH_STRATEGY": "default", "GRT_ADJUSTMENT": 0.2, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 600},
+    {"CLOCK_PERIOD": 17, "PL_TARGET_DENSITY_PCT": 50, "SYNTH_STRATEGY": "default", "GRT_ADJUSTMENT": 0.3, "DESIGN_REPAIR_MAX_WIRE_LENGTH": 450}
+  ],
+  "objectives": {
+    "time_ms": {"direction": "min", "scale": 0.3598, "positive": true},
+    "area_mm2": {"direction": "min", "scale": 0.962504, "positive": true},
+    "energy_uJ": {"direction": "min", "scale": 7.016, "positive": true}
+  },
+  "baseline_metrics": {"time_ms": 0.2566117890575083, "area_mm2": 0.961615, "energy_uJ": 7.353316456248044},
+  "budget": 12,
+  "attempts": 4,
+  "memory_mb": 8192,
+  "disk_mb": 8192,
+  "threads": 4,
+  "seconds": 10800,
+  "verify_seconds": 14400,
+  "screen": false,
+  "seed": 108,
+  "require_artifact": true,
+  "artifact_limit_mb": 512
+}
