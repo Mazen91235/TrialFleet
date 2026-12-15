@@ -559,6 +559,26 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         name = model["devices"][device]["name"]
         set_status(f"Queued qualification {trial} for {name}. It can run while dispatch is paused.")
 
+    def verify_worker():
+        device = selected(device_view)
+        if not device:
+            set_status("Select a worker to verify.")
+            return
+        name = model["devices"][device]["name"]
+        if not messagebox.askyesno(
+            "Verify worker",
+            f"Skip the worker test for {name} and allow it to receive jobs? "
+            "This records your approval without test evidence and cancels any pending test for this worker.",
+            icon="warning", default="no", parent=window,
+        ):
+            return
+        try:
+            store.verify_worker(device)
+        except ValueError as exc:
+            set_status(str(exc))
+        else:
+            set_status(f"{name} was verified by the Coordinator operator.")
+
     def start_mock_worker():
         registry = store.workers_path or store.path
         folder = registry.parent / (registry.stem + "-local-mock-worker")
@@ -608,6 +628,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     if has_qualification:
         ttk.Button(device_tools, text="Test worker", command=test_worker, style="Primary.TButton").pack(
             side="left", padx=(6, 0))
+        ttk.Button(device_tools, text="Verify worker", command=verify_worker).pack(side="left", padx=(6, 0))
     ttk.Button(device_tools, text="View device", command=show_device).pack(side="left", padx=6)
     ttk.Button(device_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=(0, 6))
     ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
@@ -673,6 +694,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 check = row["qualification"]["status"]
                 label = {"untested": "Untested", "queued": "Test queued", "running": "Testing",
                          "passed": "Verified", "failed": "Test failed"}[check]
+                if row["qualification"].get("result", {}).get("operator_verified"):
+                    label = "Verified manually"
                 if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"].get("threads", 1):
                     label = "Needs test threads"
                 identification += (label,)

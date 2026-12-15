@@ -224,6 +224,34 @@ class CoordinatorTests(unittest.TestCase):
         self.store.queue_qualification(self.second)
         self.assertIsNotNone(self.offer(self.second, health=health))
 
+    def test_manual_verification_is_scoped_and_audited(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        store = Store(self.root / "manual.sqlite", campaign, lambda: self.now)
+        device, _ = store.enroll("fixture")
+        store.queue_qualification(device)
+        approval = store.verify_worker(device)
+        self.assertEqual(store.verify_worker(device), approval)
+        status = store.snapshot()[1][0]["qualification"]
+        self.assertTrue(status["result"]["operator_verified"])
+        self.assertEqual(status["status"], "passed")
+        store.queue_qualification(device)
+        self.assertEqual(store.snapshot()[1][0]["qualification"]["status"], "queued")
+
+    def test_sync_replays_lost_offer_and_preserves_late_evidence(self):
+        self.store.setting("paused", False)
+        offer = self.store.poll(self.first, HEALTH, [], [])["offer"]
+        lease = offer["lease"]
+        self.assertEqual(self.store.poll(self.first, HEALTH, [], [])["offer"], offer)
+        self.now += 21
+        self.assertEqual(self.store.upload(self.first, lease, "log", 0, b"log")["offset"], 3)
+        self.assertEqual(self.store.upload(self.first, lease, "log", 0, b"log")["offset"], 3)
+        self.assertEqual(self.store.upload(self.first, lease, "artifact", 0, b"artifact")["offset"], 8)
+        for _ in range(2):
+            self.assertTrue(self.store.finish(self.first, lease, {"status": "passed"})["evidence_received"])
+        self.assertEqual(self.store.outcome(lease)["status"], "expired")
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE message LIKE 'Late outcome:%'").fetchone()[0], 1)
+
     def test_clock_pool_prunes_only_faster_trials_after_setup_failure(self):
         campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
         campaign.pop("qualification")

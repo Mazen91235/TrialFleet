@@ -249,7 +249,15 @@ class Worker:
                 file.seek(offset)
                 data = file.read(1024 * 1024)
                 if not data:
-                    return True
+                    if not offset or folder.name in self.jobs:
+                        return True
+                    # A restored Coordinator database can be behind the last local receipt.
+                    reply = self.client.chunk(folder.name, kind, offset, b"")
+                    if reply["closed"] or reply["offset"] == offset:
+                        return True
+                    offset = reply["offset"]
+                    write(checkpoint, offset)
+                    continue
                 reply = self.client.chunk(folder.name, kind, offset, data)
                 offset = reply["offset"]
                 write(checkpoint, offset)
@@ -385,7 +393,13 @@ class Worker:
                             failures, poll_at = 0, now + self.interval
                             if reply["offer"]:
                                 try:
-                                    self.launch(reply["offer"])
+                                    offer = reply["offer"]
+                                    folder = self.root / offer["lease"]
+                                    if (folder / "result.json").is_file():
+                                        for name in ("ack.json", "log-closed.json", "artifact-closed.json"):
+                                            (folder / name).unlink(missing_ok=True)
+                                    elif offer["lease"] not in self.jobs:
+                                        self.launch(offer)
                                 except (OSError, RuntimeError) as exc:
                                     self.client.call("finish", lease=reply["offer"]["lease"],
                                                      result={"status": "environment", "reason": str(exc)})
