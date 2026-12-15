@@ -17,9 +17,8 @@ from internet_tunnel import InternetTunnel, QUICK_URL, ready as internet_origin_
 from protocol import server
 from search import load_campaign
 from store import Store
-from worker_app import (attempt_rows, best_local, free_local_attempt_storage, launch_worker,
-                        local_ppa_run, safe_read, tail)
-from worker import cleanup_run
+from worker_app import attempt_rows, best_local, launch_worker, safe_read, tail
+from worker import Worker, cleanup_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,7 +84,7 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(argv[-5:], ["--adapter-name", "example", "--adapter-command",
                                           "python3", "/home/team/evaluate.py"])
 
-    def test_free_local_storage_keeps_result_and_requires_acknowledgement(self):
+    def test_auto_cleanup_retries_with_saved_receipt_while_offline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             lease = "a" * 32
@@ -99,22 +98,31 @@ class DesktopTests(unittest.TestCase):
             (folder / "request.json").write_text(json.dumps({"lease": lease, "adapter": "ppa"}))
             (folder / "result.json").write_text('{"status": "passed"}')
             ack = folder / "ack.json"
-            self.assertIsNone(local_ppa_run(root, lease, []))
-            ack.write_text('{"accepted": false}')
-            self.assertIsNone(local_ppa_run(root, lease, []))
-            ack.write_text('{"accepted": true, "status": "passed"}')
-            status = root / "desktop-test.json"
-            status.write_text(json.dumps({"active": [lease]}))
-            free_local_attempt_storage(root, lease, "desktop-test")
+            worker = Worker(None, root, {"ppa": []}, cleanup=["source/config/runs/ppa_*"])
+            worker.report_ready(online=False)
+            self.assertFalse(worker.reports)
             self.assertTrue(run.is_dir())
-            status.write_text('{"active": []}')
-            free_local_attempt_storage(root, lease, "desktop-test")
-            free_local_attempt_storage(root, lease, "desktop-test")
+            ack.write_text('{"accepted": false, "evidence_received": true, "status": "superseded"}')
+            iterdir = Path.iterdir
+
+            def locked_directory(path):
+                if path == run.parent.resolve():
+                    raise PermissionError("temporarily locked")
+                return iterdir(path)
+
+            with patch.object(Path, "iterdir", autospec=True, side_effect=locked_directory):
+                worker.report_ready(online=False)
+                worker.reports[lease].join(timeout=5)
+            self.assertTrue(run.is_dir())
+            self.assertFalse((folder / "cleanup-done.json").exists())
+            self.assertIn(lease, worker.cleanup_retry)
+            restarted = Worker(None, root, {"ppa": []}, cleanup=worker.cleanup)
+            restarted.report_ready(online=False)
+            restarted.reports[lease].join(timeout=5)
             self.assertFalse(run.exists())
             self.assertEqual({p.name for p in folder.iterdir()},
                              {"source", "output.log", "flow.log", "artifact.tar.gz",
-                              "request.json", "result.json", "ack.json"})
-            self.assertIsNone(local_ppa_run(root, "../outside", []))
+                              "request.json", "result.json", "ack.json", "cleanup-done.json"})
 
     def test_packaged_linux_worker_engine_inherits_host_library_path(self):
         with tempfile.TemporaryDirectory() as directory:
