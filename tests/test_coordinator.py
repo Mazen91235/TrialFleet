@@ -70,7 +70,50 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.store.upload(self.first, old["lease"], "log", 0, b"late")["offset"], 4)
         result = self.result(replacement, self.second)
         self.assertTrue(self.store.finish(self.second, replacement["lease"], result)["accepted"])
+        late = self.result(old, value=1)
+        self.assertEqual(self.store.finish(self.first, old["lease"], late),
+                         {"accepted": False, "evidence_received": True, "status": "expired"})
         self.assertEqual(self.store.snapshot()[3]["attempt"], replacement["lease"])
+
+    def test_expired_result_can_win_before_or_during_reassignment(self):
+        for reassign in (False, True):
+            with self.subTest(reassign=reassign):
+                original = self.offer()
+                lease = original["lease"]
+                self.now += 21
+                poll = self.store.poll(self.first, HEALTH, [lease])
+                self.assertEqual(poll["cancel"], [])
+                self.assertIsNone(poll["offer"])
+                self.assertEqual(self.store.outcome(lease)["status"], "expired")
+                if reassign:
+                    replacement = self.offer(self.second)
+                    self.assertEqual(replacement["id"], original["id"])
+                result = self.result(original, value=3 if not reassign else 2)
+                self.assertEqual(self.store.finish(self.first, lease, result), {"accepted": True, "status": "passed"})
+                self.assertEqual(self.store.finish(self.first, lease, result), {"accepted": True, "status": "passed"})
+                self.assertEqual(self.store.snapshot()[3]["attempt"], lease)
+                if reassign:
+                    other_lease = replacement["lease"]
+                    self.assertEqual(self.store.poll(self.second, HEALTH, [other_lease])["cancel"], [other_lease])
+                    losing = self.result(replacement, self.second, value=1)
+                    self.assertEqual(self.store.finish(self.second, other_lease, losing),
+                                     {"accepted": False, "evidence_received": True, "status": "superseded"})
+                    self.assertEqual(self.store.snapshot()[3]["attempt"], lease)
+
+    def test_concurrent_results_for_one_trial_have_one_winner(self):
+        original = self.offer()
+        self.now += 21
+        replacement = self.offer(self.second)
+        first_result, second_result = self.result(original), self.result(replacement, self.second)
+        with ThreadPoolExecutor(2) as executor:
+            first = executor.submit(self.store.finish, self.first, original["lease"], first_result)
+            second = executor.submit(self.store.finish, self.second, replacement["lease"], second_result)
+            replies = [first.result(), second.result()]
+        self.assertCountEqual([reply["accepted"] for reply in replies], [True, False])
+        self.assertTrue(next(reply for reply in replies if not reply["accepted"])["evidence_received"])
+        winner = original if replies[0]["accepted"] else replacement
+        self.assertEqual(self.store.snapshot()[3]["attempt"], winner["lease"])
+        self.assertEqual(len(self.store.event_rows()), 1)
 
     def test_renewal_remove_paused_restart_and_checkpoint(self):
         offer = self.offer()
@@ -444,6 +487,65 @@ class CoordinatorTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def test_worker_finishes_during_outage_and_wins_after_reassignment(self):
+        class OutageAfterOffer(Client):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.offered = threading.Event()
+                self.reconnected = threading.Event()
+                self.lease = None
+
+            def call(self, operation, **data):
+                if self.offered.is_set() and not self.reconnected.is_set():
+                    raise OSError("connection lost")
+                reply = super().call(operation, **data)
+                if operation == "poll" and reply["offer"]:
+                    self.lease = reply["offer"]["lease"]
+                    self.offered.set()
+                return reply
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            campaign = load_campaign(ROOT / "campaigns/mock.json")
+            campaign.update(budget=1, screen=False, settings={"delay": 0.8})
+            now = 1000
+            store = Store(root / "campaign.sqlite", campaign, clock=lambda: now, lease_seconds=.2)
+            first, token = store.enroll("first")
+            second, _ = store.enroll("second")
+            store.setting("paused", False)
+            with server(store, port=0) as http:
+                listener = threading.Thread(target=http.serve_forever, daemon=True)
+                listener.start()
+                client = OutageAfterOffer(f"http://127.0.0.1:{http.server_port}", f"{first}.{token}")
+                command = {"mock": [sys.executable, str(ROOT / "evaluate.py"), "mock"]}
+                worker = Worker(client, root / "worker", command, interval=.1, backoff=(.2,))
+                runner = threading.Thread(target=worker.run, daemon=True)
+                runner.start()
+                try:
+                    self.assertTrue(client.offered.wait(timeout=8))
+                    now += 1
+                    replacement = store.poll(second, HEALTH, [])["offer"]
+                    self.assertIsNotNone(replacement)
+                    result = worker.root / client.lease / "result.json"
+                    deadline = time.monotonic() + 8
+                    while not result.exists() and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    self.assertEqual(json.loads(result.read_text())["status"], "passed")
+                    client.reconnected.set()
+                    ack = result.with_name("ack.json")
+                    deadline = time.monotonic() + 8
+                    while not ack.exists() and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    self.assertTrue(json.loads(ack.read_text())["accepted"])
+                    self.assertEqual(store.poll(second, HEALTH, [replacement["lease"]])["cancel"],
+                                     [replacement["lease"]])
+                    self.assertEqual(store.snapshot()[3]["attempt"], client.lease)
+                finally:
+                    worker.stop.set()
+                    runner.join(timeout=5)
+                    http.shutdown()
+                    listener.join(timeout=3)
+
     def test_reconfigured_worker_replays_queued_evidence_at_new_address(self):
         campaign = load_campaign(ROOT / "campaigns/mock.json")
         campaign["qualification"] = {"params": {}, "require_artifact": False}

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     log_bytes INTEGER NOT NULL DEFAULT 0, artifact_bytes INTEGER NOT NULL DEFAULT 0,
     artifact_sha TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON attempts(trial) WHERE status='running';
+CREATE INDEX IF NOT EXISTS attempts_by_device_status ON attempts(device,status,trial);
 CREATE TABLE IF NOT EXISTS chunks (
     attempt TEXT REFERENCES attempts(id), kind TEXT, offset INTEGER, data BLOB,
     PRIMARY KEY (attempt, kind, offset));
@@ -50,7 +51,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 DISPLAY_KEYS = frozenset({"score_label", "score_metric", "log_limit_mb"})
-LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned"}
+LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned", "superseded"}
 
 
 def campaign_key(campaign):
@@ -460,7 +461,11 @@ class Store:
             for lease in active.keys() & set(leases):
                 db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
                            (now + self.lease_seconds, lease))
-            cancel = sorted(set(leases) - active.keys())
+            continuing = set(leases) & {row["id"] for row in db.execute("""
+                SELECT a.id FROM main.attempts a JOIN main.trials t ON a.trial=t.id
+                WHERE a.device=? AND a.status='expired' AND t.phase<>'qualify'
+                AND t.status IN ('queued', 'running')""", (device,))}
+            cancel = sorted(set(leases) - active.keys() - continuing)
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
             if self.timing:
                 reply["timing"] = self.timing
@@ -482,7 +487,7 @@ class Store:
                     reply["offer"] = self.job_offer(dict(trial, params=json.loads(trial["params"])),
                                                     lease, attempt["threads"], attempt["started"])
                     return reply
-            if (cancel or reply.get("qualification_lease") or len(active) >= slots or
+            if (cancel or reply.get("qualification_lease") or len(active) + len(continuing) >= slots or
                 self.campaign["adapter"] not in health.get("adapters", []) or
                 health.get("memory_free_mb", 0) < limits_config["memory_mb"] or
                 health.get("disk_free_mb", 0) < limits_config["disk_mb"] or
@@ -633,28 +638,34 @@ class Store:
             db.execute(f"UPDATE {schema}.attempts SET {column}=? WHERE id=?", (offset + len(data), lease))
             return {"offset": offset + len(data), "closed": False}
 
+    def late_outcome(self, db, schema, row, result):
+        message = "Late outcome: " + encode(result)
+        if not db.execute(f"SELECT 1 FROM {schema}.events WHERE attempt=? AND message=?",
+                          (row["id"], message)).fetchone():
+            self.message(db, row["id"], message, schema)
+        return {"accepted": False, "evidence_received": True, "status": row["status"]}
+
     def finish(self, device, lease, result):
         with self.transaction() as db:
             self.expire(db)
             schema = self.attempt_schema(db, lease)
-            row = db.execute(f"""SELECT a.*, t.phase, s.spec FROM {schema}.attempts a
+            row = db.execute(f"""SELECT a.*, t.phase, t.status AS trial_status, s.spec FROM {schema}.attempts a
                                  JOIN {schema}.trials t ON a.trial=t.id
                                  LEFT JOIN {schema}.qualifications q ON q.trial=t.id
                                  LEFT JOIN {schema}.qualification_specs s ON s.id=q.baseline
                                  WHERE a.id=? AND a.device=?""", (lease, device)).fetchone()
             if not row:
                 return {"accepted": False}
-            if row["status"] == "running" and not db.execute(
-                    f"SELECT 1 FROM {self.registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
+            enabled = db.execute(f"SELECT 1 FROM {self.registry}.devices WHERE id=? AND enabled=1",
+                                 (device,)).fetchone()
+            if row["status"] == "running" and not enabled:
                 self.close_attempt(db, schema, row, "revoked", {"reason": "device removed"}, retry=True)
                 return {"accepted": False}
-            if row["status"] in LATE_ATTEMPT_STATES:
-                message = "Late outcome: " + encode(result)
-                if not db.execute(f"SELECT 1 FROM {schema}.events WHERE attempt=? AND message=?",
-                                  (lease, message)).fetchone():
-                    self.message(db, lease, message, schema)
-                return {"accepted": False, "evidence_received": True, "status": row["status"]}
-            if row["status"] != "running":
+            salvage = (row["status"] == "expired" and enabled and row["phase"] != "qualify"
+                       and row["trial_status"] in ("queued", "running") and result.get("status") == "passed")
+            if row["status"] in LATE_ATTEMPT_STATES and not salvage:
+                return self.late_outcome(db, schema, row, result)
+            if row["status"] != "running" and not salvage:
                 return {"accepted": True, "status": row["status"]}
             status = result.get("status")
             if status not in ("passed", "failed", "oom", "interrupted", "timeout", "environment"):
@@ -690,6 +701,16 @@ class Store:
                 except (ValueError, AttributeError) as exc:
                     result = dict(result, status="failed", reason=str(exc))
                     status = "failed"
+            if salvage:
+                if status != "passed":
+                    return self.late_outcome(db, schema, row, result)
+                replacement = db.execute(f"""SELECT * FROM {schema}.attempts
+                                             WHERE trial=? AND status='running'""", (row["trial"],)).fetchone()
+                if replacement:
+                    self.close_attempt(db, schema, replacement, "superseded",
+                                       {"reason": "An earlier attempt returned a passing result first",
+                                        "winning_attempt": lease})
+                self.message(db, lease, "Accepted passing result after lease expiration", schema)
             retry = status in {"oom", "interrupted", "environment"}
             self.close_attempt(db, schema, row, status, result, retry)
             if status == "failed" and not qualification:

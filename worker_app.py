@@ -4,7 +4,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -208,34 +207,11 @@ def attempt_rows(root, active):
         if result:
             outcome = ack.get("status", result.get("status", "Recorded")) if ack else "Reporting"
             if ack and not ack.get("accepted"):
-                outcome = "Lease closed"
+                outcome = "Late evidence" if ack.get("evidence_received") else "Lease closed"
         else:
             outcome = "Running" if lease in active else "Interrupted"
         rows.append((path, outcome, request, result))
     return sorted(rows, key=lambda row: (row[2]["lease"] not in active, -row[2].get("assigned_at", 0)))
-
-
-def local_ppa_run(root, lease, active):
-    """Find the staged LibreLane run only after the Coordinator accepts the result."""
-    if not re.fullmatch(r"[0-9a-f]{32}", lease) or lease in active:
-        return None
-    root = root.resolve()
-    folder = root / lease
-    if folder.resolve() != folder:
-        return None
-    request = safe_read(folder / "request.json")
-    ack = safe_read(folder / "ack.json")
-    if (request.get("lease") != lease or request.get("adapter") != "ppa" or ack.get("accepted") is not True
-            or not (folder / "result.json").is_file()):
-        return None
-    run = folder / "source" / "config" / "runs" / ("ppa_" + lease[:12])
-    return run if run.is_dir() and run.resolve() == run else None
-
-
-def free_local_attempt_storage(root, lease, session):
-    active = safe_read(root / (session + ".json")).get("active", [])
-    if run := local_ppa_run(root, lease, active):
-        shutil.rmtree(run)
 
 
 def best_local(rows):
@@ -265,7 +241,8 @@ def main():
         migrated = home / "ppa-worker.json"
         if not migrated.exists():
             config = {"adapter": "ppa", "argv": ["python3", str(source / "evaluate.py"), "ppa"],
-                      "env": {"AGENT_PPA_REPO": saved.get("repo", "")}, "cleanup": []}
+                      "env": {"AGENT_PPA_REPO": saved.get("repo", "")},
+                      "cleanup": ["source/config/runs/ppa_*"]}
             if os.name == "nt":
                 config["wsl_distribution"] = saved.get("distro") or "Ubuntu"
             write(migrated, config)
@@ -404,18 +381,14 @@ def main():
         history.heading(name, text=name.title())
         history.column(name, width=width)
     history.pack(fill="both", expand=True, pady=(0, 8))
-    storage_row = ttk.Frame(monitor)
-    storage_row.pack(fill="x", pady=(0, 8))
-    storage_message = tk.StringVar()
-    ttk.Label(storage_row, textvariable=storage_message, style="Muted.TLabel").pack(side="right")
+    log_row = ttk.Frame(monitor)
+    log_row.pack(fill="x", pady=(0, 8))
     status = tk.StringVar(value="Stopped")
     buttons = ttk.Frame(outer)
     buttons.pack(side="bottom", fill="x", pady=(10, 0), before=notebook)
     status_label = ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850)
     status_label.pack(side="bottom", anchor="w", pady=(8, 0), before=buttons)
     replies = queue.Queue()
-    cleanup_replies = queue.Queue()
-    cleaning = False
     running = None
     starting = False
     closing = False
@@ -508,39 +481,6 @@ def main():
     stop_button.pack(side="left", padx=8)
     ttk.Label(buttons, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
 
-    def cleanup_selected():
-        nonlocal cleaning
-        selected = history.selection()
-        if cleaning or not running or not selected:
-            return
-        _, root, _, session = running
-        lease = selected[0]
-        active = safe_read(root / (session + ".json")).get("active", [])
-        if not local_ppa_run(root, lease, active):
-            return
-        if not messagebox.askyesno(
-            "Free local storage",
-            "Delete this attempt’s local PPA run directory? The logs, result, and final artifact are kept.",
-            icon="warning", default="no", parent=window,
-        ):
-            return
-        cleaning = True
-        cleanup_button.state(["disabled"])
-        storage_message.set("Removing the local PPA run…")
-
-        def clean():
-            try:
-                free_local_attempt_storage(root, lease, session)
-            except OSError as exc:
-                cleanup_replies.put(str(exc))
-            else:
-                cleanup_replies.put(None)
-
-        threading.Thread(target=clean, daemon=True).start()
-
-    cleanup_button = ttk.Button(storage_row, text="Free local storage", command=cleanup_selected, state="disabled")
-    cleanup_button.pack(side="left")
-
     def show_log(lease=None):
         if not running:
             return
@@ -590,16 +530,10 @@ def main():
 
         refresh_detail()
 
-    ttk.Button(storage_row, text="Connection log", command=show_log).pack(side="left", padx=8)
+    ttk.Button(log_row, text="Connection log", command=show_log).pack(side="left")
     history.bind("<Double-1>", lambda event: show_log(history.identify_row(event.y)) if history.identify_row(event.y) else None)
     def refresh():
-        nonlocal running, starting, cleaning
-        if not cleanup_replies.empty():
-            error = cleanup_replies.get_nowait()
-            cleaning = False
-            storage_message.set("Local PPA run removed." if error is None else "The local PPA run could not be fully removed.")
-            if error:
-                messagebox.showerror("Free local storage", error, parent=window)
+        nonlocal running, starting
         if not replies.empty():
             result, error = replies.get_nowait()
             starting = False
@@ -644,9 +578,6 @@ def main():
                     history.move(lease, "", index)
                 else:
                     history.insert("", index, iid=lease, values=entries)
-            selected = next(iter(history.selection()), None)
-            can_clean = selected and not cleaning and local_ppa_run(root, selected, active)
-            cleanup_button.state(["!disabled" if can_clean else "disabled"])
             if process.poll() is None:
                 mode = data.get("state", "Connecting")
                 if data.get("verified") is True:
@@ -723,9 +654,8 @@ def main():
             "Live CPU, memory, disk and GPU use, the trials running right now and the best verified result this "
             "computer has produced.")),
         Step(section="Watch", title="History and logs", before=lambda: notebook.select(monitor),
-             target=lambda: [history, storage_row], side="above", body=(
-            "Double-click a trial for its details and live log. For PPA, **Free local storage** removes the completed run directory "
-            "after the coordinator accepts the result.")),
+             target=lambda: [history, log_row], side="above", body=(
+            "Double-click a trial for its details and live log. Open **Connection log** for Worker service messages.")),
         Step(section="Run", title="Stopping", before=to_setup, target=lambda: [stop_button, status_label],
              side="above", body=(
             "**Stop worker** lets the current trial finish and report first. Closing the window asks before "

@@ -2,6 +2,9 @@
 import argparse
 import contextlib
 import ctypes
+import errno
+import fnmatch
+import glob
 import json
 import os
 import re
@@ -108,19 +111,47 @@ def locked(root, filename="worker.lock"):
         yield
 
 
+def cleanup_matches(path, parts):
+    """Enumerate configured globs without swallowing unreadable directory errors."""
+    if not parts:
+        yield path
+        return
+    if not path.is_dir() or path.resolve() != path:
+        return
+    name, *rest = parts
+    if name == "**":
+        yield from cleanup_matches(path, rest)
+        for child in path.iterdir():
+            if child.is_dir():
+                yield from cleanup_matches(child, parts)
+    elif glob.has_magic(name):
+        for child in path.iterdir():
+            if fnmatch.fnmatch(child.name, name):
+                yield from cleanup_matches(child, rest)
+    else:
+        yield from cleanup_matches(path / name, rest)
+
+
 def cleanup_run(folder, patterns):
-    protected = {"request.json", "result.json", "ack.json", "process.json", "artifact.tar.gz", "ppa.json"}
+    protected = {"request.json", "result.json", "ack.json", "process.json", "artifact.tar.gz", "ppa.json",
+                 "cleanup-done.json"}
+
     def preserved(path):
         name = path.name.casefold()
         return name in protected or name.endswith((".log", "-offset.json", "-closed.json"))
 
+    def raise_walk_error(error):
+        raise error
+
     for pattern in patterns:
-        for path in sorted(folder.glob(pattern), key=lambda item: len(item.parts), reverse=True):
-            if path == folder or not path.exists() or path.resolve() != path or preserved(path):
+        matches = cleanup_matches(folder, Path(pattern).parts)
+        for path in sorted(set(matches), key=lambda item: len(item.parts), reverse=True):
+            if (path == folder or not path.exists() or path.resolve() != path or preserved(path)
+                    or (pattern.endswith("/") and not path.is_dir())):
                 continue
             if path.is_dir():
                 visited = []
-                for current, directories, files in os.walk(path, followlinks=False):
+                for current, directories, files in os.walk(path, followlinks=False, onerror=raise_walk_error):
                     directory = Path(current)
                     directories[:] = [name for name in directories if (directory / name).resolve() == directory / name]
                     visited.append(directory)
@@ -129,8 +160,11 @@ def cleanup_run(folder, patterns):
                         if not preserved(item):
                             item.unlink(missing_ok=True)
                 for directory in reversed(visited):
-                    with contextlib.suppress(OSError):
+                    try:
                         directory.rmdir()
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                            raise
             else:
                 path.unlink(missing_ok=True)
 
@@ -159,6 +193,8 @@ class Worker:
         self.gpu_ids = gpu_ids
         self.gpu_jobs = {}
         self.cleanup = cleanup
+        self.cleanup_retry = {}
+        self.cleanup_thread = None
         self.host_storage = host_storage
 
     def apply_timing(self, settings, persist=True):
@@ -224,7 +260,8 @@ class Worker:
         kill(identity)
         process.wait(timeout=10)
         folder = self.root / lease
-        write(folder / "result.json", {"status": status, "reason": reason})
+        if not (folder / "result.json").exists():
+            write(folder / "result.json", {"status": status, "reason": reason})
 
     def recover(self):
         for request in self.root.glob("*/request.json"):
@@ -278,23 +315,50 @@ class Worker:
                 if log_done:
                     reply = self.client.call("finish", lease=folder.name, result=result)
                     write(folder / "ack.json", reply)
-                    if reply.get("accepted"):
-                        cleanup_run(folder, self.cleanup)
+                    if self.cleanup:
+                        self.clean_acknowledged(folder)
         except (OSError, urllib.error.URLError) as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
                 print(f"Evidence rejected for {folder.name}: {exc.read().decode()}", flush=True)
 
-    def report_ready(self):
+    def clean_acknowledged(self, folder):
+        try:
+            receipt = read(folder / "ack.json")
+            request = read(folder / "request.json")
+            if (folder.resolve() != folder or request.get("adapter") not in self.commands
+                    or not (receipt.get("accepted") or receipt.get("evidence_received"))):
+                self.cleanup_retry[folder.name] = time.monotonic() + 30
+                return
+            cleanup_run(folder, self.cleanup)
+            write(folder / "cleanup-done.json", True)
+        except (OSError, ValueError) as exc:
+            self.cleanup_retry[folder.name] = time.monotonic() + 30
+            print(f"Local cleanup for {folder.name} will retry: {exc}", flush=True)
+        else:
+            self.cleanup_retry.pop(folder.name, None)
+
+    def report_ready(self, online=True):
         for lease, thread in list(self.reports.items()):
             if not thread.is_alive():
                 del self.reports[lease]
         for request in self.root.glob("*/request.json"):
             folder = request.parent
-            if folder.name in self.reports or (folder / "ack.json").exists():
+            if folder.name in self.reports:
                 continue
-            # An evaluator may write result.json shortly before exiting. Publish after reaping it.
-            target = self.upload_running if folder.name in self.jobs else self.report
+            if (folder / "ack.json").exists():
+                if (not self.cleanup or folder.name in self.jobs or (folder / "cleanup-done.json").exists()
+                        or time.monotonic() < self.cleanup_retry.get(folder.name, 0)
+                        or (self.cleanup_thread and self.cleanup_thread.is_alive())):
+                    continue
+                target = self.clean_acknowledged
+            elif online:
+                # An evaluator may write result.json shortly before exiting. Publish after reaping it.
+                target = self.upload_running if folder.name in self.jobs else self.report
+            else:
+                continue
             thread = threading.Thread(target=target, args=(folder,), daemon=True)
+            if target == self.clean_acknowledged:
+                self.cleanup_thread = thread
             self.reports[folder.name] = thread
             thread.start()
 
@@ -332,7 +396,6 @@ class Worker:
     def run(self):
         failures, poll_at = 0, 0
         sleep_guard = SleepGuard()
-        valid_until = 0
         check_reconnect_at = 0
         with locked(self.root):
             self.recover()
@@ -345,10 +408,6 @@ class Worker:
                     now = time.monotonic()
                     self.reap()
                     sleep_guard.set(self.jobs)
-                    if now >= valid_until:
-                        for lease in list(self.jobs):
-                            if not read(self.root / lease / "request.json").get("qualification"):
-                                self.interrupt(lease, "interrupted", "Coordinator lease could not be renewed")
                     if failures and check_reconnect_at <= now < poll_at:
                         # This read-only check leaves leases and dispatch alone until a full poll.
                         with contextlib.suppress(OSError):
@@ -389,7 +448,6 @@ class Worker:
                                     if not (file.parent / "ack.json").exists():
                                         self.report(file.parent)
                                 return
-                            valid_until = now + reply["lease_seconds"]
                             failures, poll_at = 0, now + self.interval
                             if reply["offer"]:
                                 try:
@@ -413,8 +471,7 @@ class Worker:
                             check_reconnect_at = now + self.interval
                             self.publish_status("Backoff", str(exc), time.time() + delay)
                             print(f"Coordinator unavailable ({exc}); reconnecting in {delay}s", flush=True)
-                    if failures == 0:
-                        self.report_ready()
+                    self.report_ready(online=failures == 0)
                     self.stop.wait(min(self.interval, 0.5))
             finally:
                 sleep_guard.set(False)
