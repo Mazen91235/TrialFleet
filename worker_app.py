@@ -299,7 +299,7 @@ def main():
     picker = ttk.Combobox(page, values=modes, textvariable=variables["mode"], state="readonly")
     picker.grid(row=4, column=1, sticky="ew", pady=5)
     add_field(page, 5, "Trials at the same time", variables["slots"])
-    add_field(page, 6, "CPU threads per trial", variables["threads"])
+    add_field(page, 6, "Evaluator threads per trial", variables["threads"])
     mode_rows = ttk.Frame(page)
     mode_rows.grid(row=7, column=0, columnspan=3, sticky="ew")
     mode_rows.columnconfigure(1, weight=1)
@@ -316,6 +316,10 @@ def main():
                 ttk.Checkbutton(mode_rows, variable=bridge,
                                 text="Use Windows loopback bridge for WSL").grid(
                     row=2, column=1, sticky="w", pady=6)
+                ttk.Label(mode_rows, style="Muted.TLabel", wraplength=540, text=(
+                    "Use when a WSL Worker cannot reach the Windows Coordinator at 127.0.0.1 on this PC. "
+                    "Leave off for HTTPS join codes."
+                )).grid(row=3, column=1, sticky="w", pady=(0, 6))
         else:
             ttk.Label(mode_rows, text="A built-in demo workload, useful for trying TrialFleet out.",
                       style="Muted.TLabel").grid(row=0, column=1, sticky="w", pady=4)
@@ -523,7 +527,8 @@ def main():
                 request = safe_read(folder / "request.json")
                 result = safe_read(folder / "result.json")
                 summary = {"trial": request.get("id"), "phase": "Worker test" if request.get("qualification")
-                           else request.get("phase"), "parameters": request.get("params"), "result": result}
+                           else request.get("phase"), "evaluator_threads": request.get("threads"),
+                           "parameters": request.get("params"), "result": result}
                 update(details, json.dumps(summary, indent=2))
             update(log, tail(path, size=512 * 1024))
             dialog.after(1500, refresh_detail)
@@ -632,14 +637,18 @@ def main():
             "- **Mock**: a built-in demo that needs no setup.\n"
             "- **Custom**: choose a **worker JSON** with the evaluator command. On Windows the file can "
             "also name a WSL distribution so the worker and evaluator both run there.\n\n"
-            "It must match the coordinator's campaign, or no trials arrive.")),
+            "It must match the coordinator's campaign, or no trials arrive."
+            + ("\n\n**Windows loopback bridge for WSL** uses a Windows helper to reach the Coordinator "
+               "at 127.0.0.1 on the same PC when WSL NAT blocks direct localhost access. Leave it off for "
+               "HTTPS join codes or when localhost already works." if os.name == "nt" else ""))),
         Step(section="2 · Workload", title="How much work at once", before=to_setup,
              target=lambda: page.grid_slaves(row=5) + page.grid_slaves(row=6), side="below", body=(
             "- **Trials at the same time**: start with 1. Use the number of GPUs for GPU work, or more on a "
             "big CPU machine.\n"
-            "- **CPU threads per trial**: cores each trial may use. Trials at once × threads should not exceed "
-            "this computer's cores.\n\n"
-            "If a trial runs out of memory, the worker lowers this automatically and retries.")),
+            "- **Evaluator threads per trial**: parallel jobs or threads requested from the evaluator. "
+            "For PPA, 4 means `-j 4`. The operating system schedules those threads.\n"
+            "- **Logical CPUs** are the CPU processors visible to the Worker, including hardware threads. "
+            "Use that count when budgeting trials at once × threads.")),
         Step(section="Advanced", title="Rarely needed settings", before=to_setup, target=lambda: more,
              side="right", body=(
             "The address, credential and certificate the join code filled in, the worker's data folder, the "

@@ -14,7 +14,11 @@ The **Coordinator** and **Worker** are available as Windows x64 ZIP and Linux x6
 
 The Coordinator launcher browses for a campaign JSON, results database, shared worker registry, worker-test JSON, and an optional trusted Python policy. A policy defines `propose(campaign, trials, now, candidates)` and returns `(parameters, phase)` or `None`. Candidates are pairs of a configuration fingerprint and its parameter dictionary. Keep the policy quick and deterministic. The coordinator checks proposals against the configured space, phase, deadline, and trials already assigned. Changing the policy or qualification file requires a fresh results database. From source, run `python coordinator_app.py` or `python worker_app.py`.
 
-The Worker offers **Mock** and **Custom**. A custom worker JSON supplies `adapter`, `argv`, optional `env`, an optional `wsl_distribution` on Windows, and optional `cleanup` paths or globs relative to each attempt. Enable the loopback bridge for WSL NAT only when the Coordinator runs on the same Windows computer. Double-click a trial in **Monitor** to open its details and log.
+The Worker offers **Mock** and **Custom**. A custom worker JSON supplies `adapter`, `argv`, optional `env`, an optional `wsl_distribution` on Windows, and optional `cleanup` paths or globs relative to each attempt. Double-click a trial in **Monitor** to open its details and log.
+
+**Windows loopback bridge for WSL** uses a Windows helper when a Worker inside WSL NAT needs to reach the Coordinator at `http://127.0.0.1` on the same PC. Leave it off for HTTPS join codes or when WSL can already reach Windows localhost directly.
+
+**Logical CPUs** are the processors visible to the Worker, including hardware threads. **Evaluator threads per trial** sets the parallelism requested from the workload. The PPA evaluator passes this as `-j` to its tools. The operating system schedules those threads.
 
 Use the Coordinator's **Settings** tab to set the listen address, TLS files, worker poll interval, lease duration, offline threshold, and retry delays. These settings apply the next time you open a campaign and are sent to workers on their next successful poll. Campaign resource limits and trial deadlines remain part of the campaign JSON.
 

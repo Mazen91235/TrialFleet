@@ -193,7 +193,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     device_columns = [("Device", 170), ("State", 130)]
     if has_qualification:
         device_columns.append(("Qualification", 150))
-    device_columns.extend([("CPU", 120), ("RAM", 130), ("Free disk", 110), ("GPU", 200), ("Slots", 70)])
+    device_columns.extend([("CPU / logical CPUs", 148), ("RAM", 130), ("Free disk", 110), ("GPU", 200), ("Slots", 70)])
     device_view = table(devices, device_columns)
     pareto_view = table(pareto, [("Trial", 70), ("Device", 160), ("Objectives", 380), ("Attempt", 160)])
     ttk.Label(outer, textvariable=status, wraplength=1100, padding=(0, 8),
@@ -325,7 +325,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             if problem:
                 heading(page, "What went wrong")
                 ttk.Label(page, text=str(problem), wraplength=860, foreground="#f87171").pack(anchor="w")
-            facts = [("Threads", data.get("threads")), ("Slots", data.get("slots")),
+            facts = [("Evaluator threads", data.get("threads")), ("Slots", data.get("slots")),
                      ("Log size", f"{data.get('log_bytes', 0) / 1024:.1f} KiB"),
                      ("Artifact", f"{data.get('artifact_bytes', 0) / 1024:.1f} KiB" if data.get("artifact_sha") else "None"),
                      ("Artifact SHA-256", data.get("artifact_sha") or "—")]
@@ -770,7 +770,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 if check == "queued" and online and health.get("threads", 0) < store.campaign["qualification"].get("threads", 1):
                     label = "Needs test threads"
                 identification += (label,)
-            return (*identification, f"{cpu:.0f}% / {health['cpus']} cores" if cpu is not None else "—",
+            return (*identification, f"{cpu:.0f}% / {health['cpus']}" if cpu is not None else "—",
                     f"{health['memory_free_mb'] / 1024:.1f} GiB free" if health else "—",
                     f"{health['disk_free_mb'] / 1024:.1f} GiB" if health else "—", gpu or "Unavailable",
                     row["slots"])
@@ -881,13 +881,13 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             "- **Remove device** disables a device. Open **Removed devices** to review or delete its history.")),
         Step(section="Workers", title="Your fleet at a glance", before=lambda: notebooks.select(devices),
              target=lambda: device_view, side="above", body=(
-            "Every enrolled computer with its state (Online, Offline, Busy), free CPU, memory, disk and GPU, "
-            "and how many trials it runs at once. Workers that run out of memory automatically lower their slots.")),
+            "See each computer's state, CPU usage, logical CPUs visible to the Worker, available memory and disk, "
+            "GPU usage, and how many trials it can run at once.")),
         Step(section="Trials", title="Every trial, live", before=lambda: notebooks.select(history),
              target=lambda: history_view, side="above", body=(
             "Each row is one attempt: its trial number, **phase** (worker test, screen, or verify), the device, "
             "status and objective values.\n\n"
-            "Double-click a row for its parameters, metrics, timeline and full log. **Export history CSV** gives "
+            "Double-click a row for its parameters, evaluator thread count, metrics, timeline and full log. **Export history CSV** gives "
             "you everything for a spreadsheet.")),
         Step(section="Results", title="Trade-offs between goals", before=lambda: notebooks.select(pareto),
              target=lambda: pareto_view, side="above", body=(
