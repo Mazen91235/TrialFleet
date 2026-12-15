@@ -1,10 +1,45 @@
 """Locations and process entry points shared by source and packaged builds."""
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 FROZEN = getattr(sys, "frozen", False)
+
+class SleepGuard:
+    def __init__(self):
+        self.active = False
+        self.process = None
+
+    def set(self, active):
+        active = bool(active)
+        if self.active == active:
+            return
+        self.active = active
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if active else 0x80000000)
+        elif active and shutil.which("systemd-inhibit"):
+            try:
+                self.process = subprocess.Popen(
+                    ["systemd-inhibit", "--what=sleep", "--mode=block", "--who=TrialFleet",
+                     "--why=A trial is running", "cat"], stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+        elif self.process:
+            self.process.stdin.close()
+            self.process = None
+
+
+def restore_linux_library_path(env):
+    """Undo the frozen executable's library path before starting another program."""
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    if original is not None:
+        env["LD_LIBRARY_PATH"] = original
 
 
 def state_home():

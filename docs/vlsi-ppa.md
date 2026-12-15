@@ -2,7 +2,7 @@
 
 TrialFleet began as a way to tune a systolic convolution accelerator through the OpenLane/LibreLane flow on SKY130. This is the campaign set the course team used. It is the most complete real-world example in the repository: a pinned RTL commit, worker tests that reproduce a known-good flow, a clock-period probe, then flow-knob tuning.
 
-The campaigns are in [`campaigns/`](../campaigns): `ppa-clock-probe.json`, `ppa-dev.json` and the `ppa-base-p25.json` worker test. Workers use the built-in `ppa` adapter in [`evaluate.py`](../evaluate.py), or **PPA (WSL2)** mode in the Worker app on Windows.
+Use `ppa-clock-probe.json`, `ppa-dev.json` and `ppa-base-p25.json` under [campaigns](../campaigns). Set up the Worker as **Custom** with the [PPA worker example](../examples/vlsi-ppa/worker.json), which runs [evaluate.py](../evaluate.py). The saved settings of workers that used the old PPA preset are migrated automatically.
 
 ## Where the score comes from
 
@@ -38,13 +38,13 @@ Optionally set an ISO 8601 `deadline` with an explicit offset in a copy of the m
 
 ## Qualify workers and run the clock probe
 
-Open the gated clock probe with a fresh database. Its three optimization trials vary only `CLOCK_PERIOD` at 20, 18 and 17 ns. The 25 ns baseline is a separate per-worker test. The standard PPA campaign above uses the same worker qualification.
+Open the gated clock probe with its own database. It tries 20, 18 and 17 ns; 25 ns is the separate worker test. A setup-only signoff failure in a finite clock-only probe prunes faster settings. This is a search policy to save compute because individual flow runs can still vary with the period.
 
 ```powershell
 python app.py --campaign campaigns/ppa-clock-probe.json --db .state/ppa-clock-probe-qualified.sqlite
 ```
 
-1. Have each worker pass PPA preflight. Add each one with a join code ([Add a worker](operations.md#add-a-worker)): in the Worker app choose **PPA (WSL2)** on Windows or **PPA** on Linux, with one trial at a time and four CPU threads. Select each device in **Devices** and click **Test worker**. Each test runs on the selected device, and the tests can run in parallel while optimization dispatch is paused.
+1. Have each worker pass PPA preflight and join the Coordinator. In the Worker app choose **Custom** and select the local PPA worker JSON. Fill in the evaluator and accelerator checkout paths. On Windows include `"wsl_distribution": "Ubuntu-24.04"` with the installed distro name and Linux paths. Start with one trial slot and four threads. Select the device under **Devices** and click **Test worker**. Tests can run while optimization dispatch is paused.
 2. The coordinator automatically requires a full verified run and an intact artifact, checks the pinned revision and toolchain, and compares the published `base_p25` metrics. It requires exactly 20,693 cycles, with effective period, time, instance area and energy within 0.1% of 17.387 ns, 0.3598 ms, 0.962504 mm² and 7.016 µJ. Inspect failing comparisons, logs and failed attempts under **Trials and attempts → View attempt and logs**. Fix the problem and click **Test worker** again.
 3. Select **Start dispatch** when ready. Only workers marked **Verified** can receive optimization jobs. The enrolled credential and its verification are saved in the shared worker registry. A replacement machine needs its own enrollment and test. Use **Test worker** if you intentionally want to requalify an existing machine after a tool change. A new test blocks new optimization jobs for that worker until it passes. Qualification evidence is available in attempt history and separate from the optimization budget and winner.
 

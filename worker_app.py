@@ -3,6 +3,8 @@ import contextlib
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -11,11 +13,14 @@ import tkinter as tk
 import uuid
 from pathlib import Path
 from tkinter import messagebox, ttk
+from urllib.parse import urlsplit
 
 from desktop_fields import add_field, launch_window, scrollable
+from desktop_geometry import size_window
 from desktop_tour import Step, Tour, offer, tour_button, walk_tour
 from join import read_code, save_code
-from desktop_runtime import FROZEN, ROOT, hidden_window, kill_tree, spawn_child, state_home, worker_command
+from desktop_runtime import (FROZEN, ROOT, SleepGuard, hidden_window, kill_tree, restore_linux_library_path,
+                             spawn_child, state_home, worker_command)
 from desktop_theme import dark_theme
 from desktop_updates import VERSION, configure_feed, configure_key, require_latest
 from search import score
@@ -53,8 +58,33 @@ def wsl_output(distro, *argv):
     return decoded
 
 
+def wsl_host_volume(distro):
+    """Find the Windows volume containing the selected distribution's virtual disk."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                with winreg.OpenKey(root, winreg.EnumKey(root, index)) as key:
+                    try:
+                        name = winreg.QueryValueEx(key, "DistributionName")[0]
+                        if name.casefold() == distro.casefold():
+                            base = winreg.QueryValueEx(key, "BasePath")[0].removeprefix("\\\\?\\")
+                            drive = Path(base).drive
+                            return drive + "\\" if len(drive) == 2 else None
+                    except FileNotFoundError:
+                        continue
+    except OSError:
+        return None
+    return None
+
+
 def launch_worker(values, home, session):
     env = dict(os.environ)
+    if FROZEN and sys.platform.startswith("linux"):
+        # The engine has its own bundle. Start it with the host's search path, not the GUI's.
+        restore_linux_library_path(env)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     mode = values["mode"]
     adapter = "mock" if mode == "Mock" else "ppa"
     custom = None
@@ -65,6 +95,13 @@ def launch_worker(values, home, session):
                 not isinstance(custom["argv"], list) or not custom["argv"] or
                 not all(isinstance(arg, str) and arg for arg in custom["argv"])):
             raise ValueError("The evaluator file must specify an adapter name and a nonempty argv list")
+        variables = custom.get("env", {})
+        if not isinstance(variables, dict) or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                                                  or not isinstance(value, str) for key, value in variables.items()):
+            raise ValueError("The evaluator env must map environment variable names to strings.")
+        cleanup = custom.get("cleanup", [])
+        if not isinstance(cleanup, list) or not all(isinstance(path, str) for path in cleanup):
+            raise ValueError("Evaluator cleanup must be a list of trial-relative paths or patterns.")
     slots, threads = int(values["slots"]), int(values["threads"])
     credential = Path(values["credential"]).expanduser().resolve()
     endpoint = values["endpoint"]
@@ -77,8 +114,11 @@ def launch_worker(values, home, session):
             "--slots", str(slots), "--threads", str(threads)]
     filename = f"desktop-{session}"
 
-    if mode == "PPA (WSL2)":
-        distro = values["distro"]
+    distro = custom.get("wsl_distribution") if custom else values["distro"] if mode == "PPA (WSL2)" else None
+    custom_command = custom["argv"] if custom else []
+    if distro:
+        if os.name != "nt" or not isinstance(distro, str):
+            raise ValueError("Select a WSL distribution only on a Windows host.")
         if not distro:
             raise ValueError("Enter the WSL distribution name")
 
@@ -89,7 +129,11 @@ def launch_worker(values, home, session):
                        wsl_output(distro, "sh", "-c", 'printf "%s" "$HOME/.local/state/ppa-coordinator/worker"'))
         local_root = Path(wsl_output(distro, "wslpath", "-a", "-w", remote_root))
         source = ROOT / "worker-source" if FROZEN else ROOT
-        if values["repo"]:
+        if custom:
+            env_override = [key + "=" + (linux_path(value) if Path(value).is_absolute() else value)
+                            for key, value in variables.items()]
+            custom_command = [linux_path(value) if Path(value).is_absolute() else value for value in custom_command]
+        elif values["repo"]:
             env_override = ["AGENT_PPA_REPO=" + linux_path(values["repo"])]
         else:
             env_override = []
@@ -99,14 +143,20 @@ def launch_worker(values, home, session):
                    "--status-file", f"{remote_root}/{filename}.json", "--stop-file", f"{remote_root}/{filename}.stop"]
         if ca:
             command += ["--ca", linux_path(str(ca))]
-        if values["bridge"]:
+        if not re.match(r"^/mnt/[a-zA-Z]/", remote_root) and (volume := wsl_host_volume(distro)):
+            with contextlib.suppress(ValueError, OSError, subprocess.SubprocessError):
+                command += ["--host-storage", linux_path(volume)]
+        address = urlsplit(endpoint)
+        if values["bridge"] and (address.scheme, address.hostname) == ("http", "127.0.0.1"):
             command += (["--windows-relay", linux_path(worker_command()[0])] if FROZEN
                         else ["--windows-python", linux_path(sys.executable)])
     else:
         if mode == "PPA" and os.name == "nt":
             raise ValueError("Choose PPA (WSL2) on Windows")
         local_root = Path(values["state"]).expanduser().resolve() if values["state"] else home / "worker"
-        if values["repo"]:
+        if custom:
+            env.update(variables)
+        elif values["repo"]:
             env["AGENT_PPA_REPO"] = str(Path(values["repo"]).expanduser().resolve())
         command = [*worker_command(), *argv, "--credential-file", str(credential),
                    "--state", str(local_root), "--status-file", str(local_root / (filename + ".json")),
@@ -116,7 +166,7 @@ def launch_worker(values, home, session):
     local_root.mkdir(parents=True, exist_ok=True)
     log = home / f"{filename}.log"
     if custom:
-        command += ["--adapter-name", adapter, "--adapter-command", *custom["argv"]]
+        command += ["--cleanup-json", json.dumps(cleanup), "--adapter-name", adapter, "--adapter-command", *custom_command]
     with log.open("wb", buffering=0) as handle:
         process = spawn_child(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, creationflags=hidden_window())
@@ -136,8 +186,13 @@ def describe_health(health):
         used, total = device.get("used_mb"), device.get("total_mb")
         gpu.append(f"{device['name']}  {str(utilization) + '%' if utilization is not None else '—'}  "
                    f"{f'{used}/{total} MiB VRAM' if used is not None and total is not None else 'VRAM unavailable'}")
-    return (f"CPU  {cpu}\nRAM available  {mib('memory_free_mb')} / {mib('memory_total_mb')}\n"
-            f"Disk free  {mib('disk_free_mb')} / {mib('disk_total_mb')}\n"
+    environment = health.get("environment", "Worker")
+    disk = (f"Trial space available  {mib('disk_free_mb')}\n"
+            f"WSL filesystem free  {mib('disk_guest_free_mb')} / {mib('disk_total_mb')}\n"
+            f"Windows backing volume free  {mib('disk_host_free_mb')}"
+            if environment == "WSL" else f"Trial filesystem free  {mib('disk_free_mb')} / {mib('disk_total_mb')}")
+    return (f"{environment} CPU  {cpu}\n{environment} RAM available  {mib('memory_free_mb')} / {mib('memory_total_mb')}\n"
+            f"{disk}\n"
             f"GPU  {', '.join(gpu) or 'Unavailable'}")
 
 
@@ -158,6 +213,29 @@ def attempt_rows(root, active):
             outcome = "Running" if lease in active else "Interrupted"
         rows.append((path, outcome, request, result))
     return sorted(rows, key=lambda row: (row[2]["lease"] not in active, -row[2].get("assigned_at", 0)))
+
+
+def local_ppa_run(root, lease, active):
+    """Find the staged LibreLane run only after the Coordinator accepts the result."""
+    if not re.fullmatch(r"[0-9a-f]{32}", lease) or lease in active:
+        return None
+    root = root.resolve()
+    folder = root / lease
+    if folder.resolve() != folder:
+        return None
+    request = safe_read(folder / "request.json")
+    ack = safe_read(folder / "ack.json")
+    if (request.get("lease") != lease or request.get("adapter") != "ppa" or ack.get("accepted") is not True
+            or not (folder / "result.json").is_file()):
+        return None
+    run = folder / "source" / "config" / "runs" / ("ppa_" + lease[:12])
+    return run if run.is_dir() and run.resolve() == run else None
+
+
+def free_local_attempt_storage(root, lease, session):
+    active = safe_read(root / (session + ".json")).get("active", [])
+    if run := local_ppa_run(root, lease, active):
+        shutil.rmtree(run)
 
 
 def best_local(rows):
@@ -182,6 +260,16 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     settings = home / "worker-settings.json"
     saved = safe_read(settings)
+    if saved.get("mode") in ("PPA", "PPA (WSL2)"):
+        source = ROOT / "worker-source" if FROZEN else ROOT
+        migrated = home / "ppa-worker.json"
+        if not migrated.exists():
+            config = {"adapter": "ppa", "argv": ["python3", str(source / "evaluate.py"), "ppa"],
+                      "env": {"AGENT_PPA_REPO": saved.get("repo", "")}, "cleanup": []}
+            if os.name == "nt":
+                config["wsl_distribution"] = saved.get("distro") or "Ubuntu"
+            write(migrated, config)
+        saved.update(mode="Custom", evaluator=str(migrated))
     window, outer = launch_window("TrialFleet Worker", "Connect this machine and monitor the trials it runs.",
                                   size=(1020, 840))
     notebook = ttk.Notebook(outer)
@@ -195,7 +283,7 @@ def main():
     variables = {key: tk.StringVar(value=saved.get(key, value)) for key, value in defaults.items()}
     join_code = tk.StringVar()
     joined = tk.StringVar()
-    modes = ["Mock", "PPA (WSL2)" if os.name == "nt" else "PPA", "Custom"]
+    modes = ["Mock", "Custom"]
     page = scrollable(setup, padding=(4, 4, 12, 4))
     page.columnconfigure(1, weight=1)
     page.columnconfigure(0, minsize=210)
@@ -247,12 +335,9 @@ def main():
         mode = variables["mode"].get()
         if mode == "Custom":
             add_field(mode_rows, 0, "Evaluator JSON", variables["evaluator"], "open")
-        elif mode.startswith("PPA"):
-            add_field(mode_rows, 0, "Accelerator checkout", variables["repo"], "folder")
             if os.name == "nt":
-                add_field(mode_rows, 1, "WSL distribution", variables["distro"])
                 ttk.Checkbutton(mode_rows, variable=bridge,
-                                text="Coordinator runs on this same Windows computer").grid(
+                                text="Use Windows loopback bridge for WSL").grid(
                     row=2, column=1, sticky="w", pady=6)
         else:
             ttk.Label(mode_rows, text="A built-in demo workload, useful for trying TrialFleet out.",
@@ -318,24 +403,24 @@ def main():
     for name, width in (("trial", 80), ("phase", 120), ("status", 125), ("parameters", 480)):
         history.heading(name, text=name.title())
         history.column(name, width=width)
-    history.pack(fill="x", pady=(0, 8))
-    log_frame = ttk.Frame(monitor)
-    log_frame.pack(fill="both", expand=True)
-    log = make_text(log_frame, height=10, wrap="word", font=("Consolas", 10), padx=8, pady=8)
-    scroll = ttk.Scrollbar(log_frame, command=log.yview)
-    log.configure(yscrollcommand=scroll.set)
-    scroll.pack(side="right", fill="y")
-    log.pack(side="left", fill="both", expand=True)
-    log.configure(state="disabled")
+    history.pack(fill="both", expand=True, pady=(0, 8))
+    storage_row = ttk.Frame(monitor)
+    storage_row.pack(fill="x", pady=(0, 8))
+    storage_message = tk.StringVar()
+    ttk.Label(storage_row, textvariable=storage_message, style="Muted.TLabel").pack(side="right")
     status = tk.StringVar(value="Stopped")
     buttons = ttk.Frame(outer)
     buttons.pack(side="bottom", fill="x", pady=(10, 0), before=notebook)
     status_label = ttk.Label(outer, textvariable=status, style="Muted.TLabel", wraplength=850)
     status_label.pack(side="bottom", anchor="w", pady=(8, 0), before=buttons)
     replies = queue.Queue()
+    cleanup_replies = queue.Queue()
+    cleaning = False
     running = None
     starting = False
     closing = False
+    sleep_guard = SleepGuard()
+    window.bind("<Destroy>", lambda event: sleep_guard.set(False) if event.widget == window else None, add="+")
 
     def start():
         nonlocal starting
@@ -351,6 +436,8 @@ def main():
             variables["endpoint"].set(record["endpoint"])
             variables["credential"].set(str(credential))
             variables["ca"].set(str(ca) if ca else "")
+            if record["endpoint"].startswith("https://"):
+                bridge.set(False)
             join_code.set("")
             describe_connection()
         if not variables["credential"].get().strip():
@@ -421,8 +508,98 @@ def main():
     stop_button.pack(side="left", padx=8)
     ttk.Label(buttons, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
 
+    def cleanup_selected():
+        nonlocal cleaning
+        selected = history.selection()
+        if cleaning or not running or not selected:
+            return
+        _, root, _, session = running
+        lease = selected[0]
+        active = safe_read(root / (session + ".json")).get("active", [])
+        if not local_ppa_run(root, lease, active):
+            return
+        if not messagebox.askyesno(
+            "Free local storage",
+            "Delete this attempt’s local PPA run directory? The logs, result, and final artifact are kept.",
+            icon="warning", default="no", parent=window,
+        ):
+            return
+        cleaning = True
+        cleanup_button.state(["disabled"])
+        storage_message.set("Removing the local PPA run…")
+
+        def clean():
+            try:
+                free_local_attempt_storage(root, lease, session)
+            except OSError as exc:
+                cleanup_replies.put(str(exc))
+            else:
+                cleanup_replies.put(None)
+
+        threading.Thread(target=clean, daemon=True).start()
+
+    cleanup_button = ttk.Button(storage_row, text="Free local storage", command=cleanup_selected, state="disabled")
+    cleanup_button.pack(side="left")
+
+    def show_log(lease=None):
+        if not running:
+            return
+        _, root, service_log, _ = running
+        folder = root / lease if lease else None
+        path = folder / "output.log" if folder else service_log
+        dialog = tk.Toplevel(window)
+        dialog.title("Trial details" if folder else "Worker connection log")
+        size_window(dialog, (900, 650), (540, 400))
+        panes = ttk.Notebook(dialog)
+        panes.pack(fill="both", expand=True, padx=14, pady=14)
+        overview, panel = ttk.Frame(panes, padding=10), ttk.Frame(panes, padding=10)
+        if folder:
+            panes.add(overview, text="Overview")
+        panes.add(panel, text="Log")
+
+        def text_area(parent):
+            widget = make_text(parent, wrap="word", padx=10, pady=10)
+            scrollbar = ttk.Scrollbar(parent, command=widget.yview)
+            widget.configure(yscrollcommand=scrollbar.set, state="disabled")
+            scrollbar.pack(side="right", fill="y")
+            widget.pack(side="left", fill="both", expand=True)
+            return widget
+
+        details = text_area(overview) if folder else None
+        log = text_area(panel)
+
+        def update(widget, text):
+            if widget.get("1.0", "end-1c") == text:
+                return
+            position, end = widget.yview()
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+            widget.yview_moveto(1 if end >= .98 and widget == log else position)
+
+        def refresh_detail():
+            if details is not None:
+                request = safe_read(folder / "request.json")
+                result = safe_read(folder / "result.json")
+                summary = {"trial": request.get("id"), "phase": "Worker test" if request.get("qualification")
+                           else request.get("phase"), "parameters": request.get("params"), "result": result}
+                update(details, json.dumps(summary, indent=2))
+            update(log, tail(path, size=512 * 1024))
+            dialog.after(1500, refresh_detail)
+
+        refresh_detail()
+
+    ttk.Button(storage_row, text="Connection log", command=show_log).pack(side="left", padx=8)
+    history.bind("<Double-1>", lambda event: show_log(history.identify_row(event.y)) if history.identify_row(event.y) else None)
     def refresh():
-        nonlocal running, starting
+        nonlocal running, starting, cleaning
+        if not cleanup_replies.empty():
+            error = cleanup_replies.get_nowait()
+            cleaning = False
+            storage_message.set("Local PPA run removed." if error is None else "The local PPA run could not be fully removed.")
+            if error:
+                messagebox.showerror("Free local storage", error, parent=window)
         if not replies.empty():
             result, error = replies.get_nowait()
             starting = False
@@ -438,6 +615,8 @@ def main():
             process, root, service_log, name = running
             data = safe_read(root / (name + ".json"))
             active = data.get("active", [])
+            if os.name == "nt":
+                sleep_guard.set(active and process.poll() is None)
             health.set(describe_health(data.get("health", {})))
             rows = attempt_rows(root, active)
             process_stats = data.get("health", {}).get("processes", {})
@@ -445,10 +624,10 @@ def main():
             for path, _, request, _ in rows:
                 if path.parent.name in active:
                     resource = process_stats.get(path.parent.name, {})
-                    cpu, rss = resource.get("cpu_pct_one_core"), resource.get("rss_mb_sum")
+                    cpu, rss = resource.get("cpu_pct_capacity"), resource.get("rss_mb_sum")
                     parts = [f"Trial {request['id']}"]
                     if cpu is not None:
-                        parts.append(f"CPU {cpu:.0f}%")
+                        parts.append(f"CPU {cpu:.0f}% of worker capacity")
                     if rss is not None:
                         parts.append(f"RSS {rss:.0f} MiB")
                     active_labels.append("  ".join(parts))
@@ -466,17 +645,12 @@ def main():
                 else:
                     history.insert("", index, iid=lease, values=entries)
             selected = next(iter(history.selection()), None)
-            log_path = root / (selected or active[0]) / "output.log" if selected or active else service_log
-            text = tail(log_path)
-            if text != log.get("1.0", "end-1c"):
-                scroll = log.yview()
-                log.configure(state="normal")
-                log.delete("1.0", "end")
-                log.insert("1.0", text)
-                log.configure(state="disabled")
-                log.yview_moveto(1 if scroll[1] >= .98 else scroll[0])
+            can_clean = selected and not cleaning and local_ppa_run(root, selected, active)
+            cleanup_button.state(["!disabled" if can_clean else "disabled"])
             if process.poll() is None:
                 mode = data.get("state", "Connecting")
+                if data.get("verified") is True:
+                    mode += "  •  Verified"
                 if data.get("retry_at"):
                     mode += f"  •  retry in {max(0, round(data['retry_at'] - time.time()))}s"
                 status.set(mode)
@@ -525,9 +699,8 @@ def main():
         Step(section="2 · Workload", title="What this computer runs", before=to_setup,
              target=lambda: [picker, mode_rows], side="below", body=(
             "- **Mock**: a built-in demo that needs no setup.\n"
-            "- **PPA" + (" (WSL2)" if os.name == "nt" else "") + "**: the VLSI flow. Enter the accelerator "
-            "checkout" + (" and your WSL distribution (usually Ubuntu)" if os.name == "nt" else "") + ".\n"
-            "- **Custom**: any project. Choose its **evaluator JSON**, which says which command runs one trial.\n\n"
+            "- **Custom**: choose a **worker JSON** with the evaluator command. On Windows the file can "
+            "also name a WSL distribution so the worker and evaluator both run there.\n\n"
             "It must match the coordinator's campaign, or no trials arrive.")),
         Step(section="2 · Workload", title="How much work at once", before=to_setup,
              target=lambda: page.grid_slaves(row=5) + page.grid_slaves(row=6), side="below", body=(
@@ -550,9 +723,9 @@ def main():
             "Live CPU, memory, disk and GPU use, the trials running right now and the best verified result this "
             "computer has produced.")),
         Step(section="Watch", title="History and logs", before=lambda: notebook.select(monitor),
-             target=lambda: [history, log_frame], side="above", body=(
-            "Every trial this computer ran. Click one to see its log below; with nothing selected, the log "
-            "follows the current trial.")),
+             target=lambda: [history, storage_row], side="above", body=(
+            "Double-click a trial for its details and live log. For PPA, **Free local storage** removes the completed run directory "
+            "after the coordinator accepts the result.")),
         Step(section="Run", title="Stopping", before=to_setup, target=lambda: [stop_button, status_label],
              side="above", body=(
             "**Stop worker** lets the current trial finish and report first. Closing the window asks before "

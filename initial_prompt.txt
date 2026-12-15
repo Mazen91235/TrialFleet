@@ -1,6 +1,6 @@
 Set up this machine as a worker for our team's Systolic Convolution Accelerator PPA campaign. Do the setup and short checks yourself in the current environment. Reuse working installations. Ask the machine owner only for access, approval, or information you cannot discover locally.
 
-If the Worker desktop package is available, the operator can use its Connection tab instead of leaving a shell open. Use the same endpoint, credential file, evaluator, and persistent state directory described below. Choose PPA (WSL2) on a Windows desktop for real course jobs. The Linux toolchain and preflight still apply. Use the Monitor tab to verify the connection, active trial, and results.
+If the desktop package is available, select Custom and use examples/vlsi-ppa/worker.json. Configure local evaluator and checkout paths. On Windows set wsl_distribution to the exact installed Ubuntu distro and use Linux paths. Preserve the existing join credential and worker spool.
 
 Project and scope
 

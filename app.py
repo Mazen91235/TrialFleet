@@ -18,6 +18,7 @@ from pathlib import Path
 from protocol import server
 from desktop_runtime import hidden_window, spawn_child, stop_child, worker_command
 from records import export, journal
+from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
 from join import make_code, self_signed_pem, worker_endpoint
 from search import fingerprint, frontier, load_campaign, score, vector
@@ -53,7 +54,7 @@ def maintenance(store, errors, stop):
         stop.wait(2)
 
 
-def desktop(store, args, coordinator, errors):
+def desktop(store, args, coordinator, errors, tunnel=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
@@ -177,6 +178,8 @@ def desktop(store, args, coordinator, errors):
         return widget
 
     history = tab("Trials and attempts")
+    pool = tab("Trial pool")
+    pool_view = table(pool, [("Trial", 80), ("Phase", 100), ("State", 100), ("Parameters", 240), ("Reason", 410)])
     devices = tab("Devices")
     pareto = tab("Trade-offs")
     tools = ttk.Frame(history)
@@ -369,82 +372,37 @@ def desktop(store, args, coordinator, errors):
         ttk.Label(holder, textvariable=title, style="Title.TLabel").pack(anchor="w")
         ttk.Label(holder, textvariable=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         page = scrollable(holder, padding=(0, 0, 14, 10))
-        latest = {}
-
-        def render(machine, rows):
-            for child in page.winfo_children():
-                child.destroy()
-            seen = machine.get("seen")
-            online = bool(machine.get("enabled") and seen and time.time() - seen < store.offline_seconds)
-            title.set(f"{machine.get('name', device[:12])}  ·  {'● Online' if online else '○ Offline'}")
-            subtitle.set(f"Worker {device[:12]}  ·  last seen {when(seen)}  ·  "
-                         f"{machine.get('slots', '—')} trial slot(s)")
-            counts = Counter(row["status"] for row in rows)
-            verified = [row for row in rows if row["status"] == "passed" and row["phase"] == "verify"
-                        and all(name in row["metrics"] for name in store.campaign["objectives"])]
-            top = min(verified, key=lambda row: score(store.campaign, row["metrics"]), default=None)
-            card_row(page, [("Attempts", str(len(rows)), False), ("Passed", str(counts["passed"]), True),
-                         ("Failed", str(counts["failed"]), False),
-                         (best_label if primary else "Best combined score", (f"{top['metrics'][primary]:.4g}" if primary in top["metrics"] else
-                                       f"{score(store.campaign, top['metrics']):.4g}") if top else "—", False)])
-            health = machine.get("health") or {}
-            heading(page, "Hardware right now")
-
-            def gib(key):
-                value = health.get(key)
-                return f"{value / 1024:.1f} GiB" if value is not None else "—"
-
-            gpus = ", ".join(f"{gpu.get('name', 'GPU')} ({gpu.get('used_mb', '?')}/{gpu.get('total_mb', '?')} MiB)"
-                             for gpu in health.get("gpus", [])) or "None detected"
-            cpu = health.get("cpu_pct")
-            pairs(page, [("CPU", f"{cpu:.0f}% of {health.get('cpus', '?')} cores" if cpu is not None else "—"),
-                         ("Memory free", f"{gib('memory_free_mb')} of {gib('memory_total_mb')}"),
-                         ("Disk free", f"{gib('disk_free_mb')} of {gib('disk_total_mb')}"), ("GPUs", gpus),
-                         ("Workloads", ", ".join(health.get("adapters", [])) or "—")])
-            if machine.get("qualification"):
-                check = machine["qualification"]
-                heading(page, "Worker test")
-                pairs(page, [("Status", status_text(check["status"])),
-                             ("Trial", number(check.get("trial") or "—"))])
-            if top:
-                heading(page, f"Best verified trial on this machine  (trial {top['trial']})")
-                pairs(page, [(name, number(top["metrics"][name])) for name in store.campaign["objectives"]] +
-                      [(name, number(value)) for name, value in sorted(top["params"].items())])
-            heading(page, "Attempts  (double-click to open)")
-            holder_table = ttk.Frame(page)
-            holder_table.pack(fill="x")
-            columns = (("Trial", 70), ("Phase", 110), ("Status", 110), ("Started", 170), ("Took", 90), ("Objectives", 330))
-            attempts_table = ttk.Treeview(holder_table, columns=[name for name, _ in columns], show="headings",
-                                          height=max(3, min(len(rows), 12)), selectmode="browse")
-            for name, width in columns:
-                attempts_table.heading(name, text=name)
-                attempts_table.column(name, width=width, minwidth=60)
-            for row in rows:
-                objectives = ", ".join(f"{name} {number(row['metrics'][name])}" for name in store.campaign["objectives"]
-                                       if name in row["metrics"])
-                attempts_table.insert("", "end", iid=row["id"], values=(
-                    row["trial"], "Worker test" if row["phase"] == "qualify" else row["phase"],
-                    status_text(row["status"]), when(row["started"]), duration(row["started"], row["ended"]),
-                    objectives))
-            attempts_table.pack(side="left", fill="x", expand=True)
-            bar = ttk.Scrollbar(holder_table, command=attempts_table.yview)
-            attempts_table.configure(yscrollcommand=bar.set)
-            bar.pack(side="right", fill="y")
-            attempts_table.bind("<Double-1>", lambda _event: show_attempt(lease=selected(attempts_table)))
+        summary = tk.StringVar(master=dialog)
+        ttk.Label(page, textvariable=summary, justify="left").pack(anchor="w", pady=(8, 12))
+        heading(page, "Attempts  (double-click to open)")
+        attempts_table = table(page, [("Trial", 70), ("Phase", 105), ("Status", 105),
+                                     ("Started", 155), ("Took", 85), ("Objectives", 300)])
+        attempts_table.bind("<Double-1>", lambda _event: show_attempt(lease=selected(attempts_table)))
 
         def draw():
             if not dialog.winfo_exists():
                 return
             machine = model["devices"].get(device, {})
+            seen = machine.get("seen")
+            online = bool(machine.get("enabled") and seen and time.time() - seen < store.offline_seconds)
+            health = machine.get("health", {})
+            title.set(f"{machine.get('name', device[:12])}  ·  {'Online' if online else 'Offline'}")
+            subtitle.set(f"Worker {device[:12]}  ·  last seen {when(seen)}  ·  {machine.get('slots', '—')} trial slot(s)")
+            from worker_app import describe_health
+            qualification = machine.get("qualification")
+            summary.set(describe_health(health) + (f"\nWorker test: {status_text(qualification['status'])}"
+                                                  if qualification else ""))
             rows = sorted((store.outcome(lease) for lease, row in model["attempts"].items()
                            if row["device"] == device), key=lambda row: row["started"], reverse=True)
-            seen = machine.get("seen")
-            key = json.dumps([machine, rows, bool(seen and time.time() - seen < store.offline_seconds)],
-                             sort_keys=True, default=str)
-            if key != latest.get("key"):
-                latest["key"] = key
-                render(machine, rows)
-            dialog.after(4000, draw)
+            values = {}
+            for row in rows:
+                objectives = ", ".join(f"{name} {number(row['metrics'][name])}" for name in store.campaign["objectives"]
+                                       if name in row["metrics"])
+                values[row["id"]] = (row["trial"], "Worker test" if row["phase"] == "qualify" else row["phase"],
+                                     status_text(row["status"]), when(row["started"]),
+                                     duration(row["started"], row["ended"]), objectives)
+            sync(attempts_table, values)
+            dialog.after(1500, draw)
 
         draw()
         return dialog
@@ -455,7 +413,7 @@ def desktop(store, args, coordinator, errors):
         size_window(dialog, (720, 560), (540, 420))
         panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill="both", expand=True)
-        remote = bool(args.cert)
+        remote = bool(args.cert) or tunnel is not None
         ttk.Label(panel, text="Add a worker in 3 steps", style="Title.TLabel").pack(anchor="w")
         steps = ("1.  Install TrialFleet Worker on the computer that will run trials.\n"
                  "2.  Name that computer below and click Create join code.\n"
@@ -463,20 +421,21 @@ def desktop(store, args, coordinator, errors):
         ttk.Label(panel, text=steps, justify="left").pack(anchor="w", pady=(8, 10))
         if not remote:
             ttk.Label(panel, wraplength=660, style="Muted.TLabel", text=(
-                "This coordinator only accepts workers on this computer. For other computers, close it, tick "
-                "\"Let workers on other computers connect\" in the launcher and open the campaign again.")
+                "To connect workers on another computer, reopen the campaign with Local network or Internet "
+                "in Worker connections.")
                 ).pack(anchor="w", pady=(0, 8))
         form = ttk.Frame(panel)
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
         name = tk.StringVar()
-        address = tk.StringVar(value=worker_endpoint(args.bind, args.port, args.cert))
+        address = tk.StringVar(value="" if tunnel else worker_endpoint(args.bind, args.port, args.cert))
         ttk.Label(form, text="Worker name").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
         entry = ttk.Entry(form, textvariable=name)
         entry.grid(row=0, column=1, sticky="ew", pady=4)
         entry.focus_set()
         ttk.Label(form, text="Coordinator address").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
-        ttk.Entry(form, textvariable=address).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Entry(form, textvariable=address, state="readonly" if tunnel else "normal").grid(
+            row=1, column=1, sticky="ew", pady=4)
         result = ttk.Frame(panel)
         output = text_widget(result, height=4, wrap="char", font=("Consolas", 9), padx=6, pady=6)
         output.pack(fill="x")
@@ -494,6 +453,8 @@ def desktop(store, args, coordinator, errors):
             set_status("Copied. Paste it into the Worker app.")
 
         def add():
+            if tunnel and not tunnel.endpoint:
+                return
             if not name.get().strip():
                 messagebox.showinfo("Add a worker", "Enter a name for the worker computer.", parent=dialog)
                 return
@@ -511,6 +472,31 @@ def desktop(store, args, coordinator, errors):
 
         button = ttk.Button(panel, text="Create join code", command=add, style="Primary.TButton")
         button.pack(anchor="w", pady=(10, 0))
+        if tunnel:
+            tunnel_note = ttk.Label(panel, wraplength=660, style="Muted.TLabel")
+            tunnel_note.pack(anchor="w")
+
+            def refresh_endpoint():
+                available = tunnel.endpoint
+                address.set(available or "")
+                button.configure(state="normal" if available else "disabled")
+                if tunnel.error:
+                    message = tunnel.error
+                elif tunnel.url and not available:
+                    message = "The Internet tunnel disconnected. Reopen the campaign to restart it."
+                elif available:
+                    message = ("Temporary address. It changes when the Coordinator restarts."
+                               if available.endswith(".trycloudflare.com") else
+                               "Stable tunnel address is ready for workers on other networks.")
+                elif tunnel.waiting_for_endpoint:
+                    message = "Tunnel created. Waiting for its public address to respond…"
+                else:
+                    message = "Starting the Internet tunnel…"
+                tunnel_note.configure(text=message)
+                if button.winfo_manager() and not secret:
+                    dialog.after(700, refresh_endpoint)
+
+            refresh_endpoint()
         setup = ttk.Frame(panel)
         instructions = text_widget(setup, height=12, wrap="word", padx=8, pady=8)
         instructions.pack(fill="both", expand=True)
@@ -625,6 +611,9 @@ def desktop(store, args, coordinator, errors):
     ttk.Button(device_tools, text="View device", command=show_device).pack(side="left", padx=6)
     ttk.Button(device_tools, text="Reconnect", command=reconnect_device).pack(side="left", padx=(0, 6))
     ttk.Button(device_tools, text="Remove device", command=remove_device).pack(side="left")
+    show_removed = tk.BooleanVar(value=False)
+    ttk.Checkbutton(device_tools, text="Removed devices", variable=show_removed,
+                    command=lambda: refresh()).pack(side="left", padx=8)
     local_process = [None]
     local_stop = [None]
     if store.campaign["adapter"] == "mock":
@@ -692,7 +681,20 @@ def desktop(store, args, coordinator, errors):
                     f"{health['disk_free_mb'] / 1024:.1f} GiB" if health else "—", gpu or "Unavailable",
                     row["slots"])
 
-        sync(device_view, {row["id"]: display_health(row) for row in machines})
+        sync(device_view, {row["id"]: display_health(row) for row in machines
+                           if bool(row["enabled"]) != show_removed.get()})
+        planned = {}
+        for row in trials:
+            reason = json.loads(row.get("result") or "{}").get("reason", "")
+            if row["phase"] != "qualify" and (row["status"] in ("queued", "running") or reason.startswith("Pruned")):
+                planned[str(row["id"])] = (row["id"], row["phase"], row["status"],
+                                           json.dumps(row["params"], sort_keys=True), reason)
+        known = {json.dumps(row["params"], sort_keys=True) for row in trials if row["phase"] != "qualify"}
+        for index, seed in enumerate(store.campaign.get("seeds", []), 1):
+            params = json.dumps(seed, sort_keys=True)
+            if params not in known:
+                planned[f"seed-{index}"] = ("—", "—", "Planned seed", params, "")
+        sync(pool_view, planned)
 
         def attempt_values(row):
             trial = model["trials"][row["trial"]]
@@ -888,6 +890,7 @@ def main(argv=None):
     parser.add_argument("--qualification", type=Path, help="Worker qualification JSON override")
     parser.add_argument("--runtime-settings", type=Path, help="Coordinator connection settings JSON")
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--internet", action="store_true", help="Start an outbound HTTPS tunnel")
     parser.add_argument("--gui-smoke", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     campaign = load_campaign(args.campaign, args.qualification)
@@ -910,7 +913,10 @@ def main(argv=None):
 
 
 def run_coordinator(store, args):
+    if args.internet and (args.bind != "127.0.0.1" or args.cert or args.key):
+        raise ValueError("Internet mode requires the loopback HTTP listener (127.0.0.1).")
     coordinator = start_service(store, args)
+    tunnel = InternetTunnel(coordinator.server_address[1]) if args.internet else None
     errors = queue.Queue()
     stop = threading.Event()
     housekeeping = threading.Thread(target=maintenance, args=(store, errors, stop), daemon=True)
@@ -918,16 +924,24 @@ def run_coordinator(store, args):
     try:
         if args.headless:
             print(f"Listening on {coordinator.server_address}", flush=True)
+            advertised = not tunnel
             while not stop.wait(2):
+                if not advertised and tunnel.endpoint:
+                    print(f"Internet address: {tunnel.endpoint}", flush=True)
+                    advertised = True
+                elif not advertised and tunnel.error:
+                    raise RuntimeError(tunnel.error)
                 store.snapshot()
                 while not errors.empty():
                     print(errors.get_nowait(), file=sys.stderr)
         else:
-            desktop(store, args, coordinator, errors)
+            desktop(store, args, coordinator, errors, tunnel)
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        if tunnel:
+            tunnel.close()
         coordinator.shutdown()
         coordinator.server_close()
         housekeeping.join()

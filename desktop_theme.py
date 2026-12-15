@@ -49,12 +49,12 @@ def dark_theme(window):
     style.configure("TButton", background=raised, foreground=ink, padding=(12, 7), borderwidth=1,
                     bordercolor=border)
     style.map("TButton", background=[("disabled", panel_color), ("pressed", "#1d2d47"), ("active", "#22324d")],
-              foreground=[("disabled", "#5d6f8b")], bordercolor=[("focus", accent)])
+              foreground=[("disabled", "#5d6f8b")])
     style.configure("Primary.TButton", background=accent, foreground=c["accent_ink"], bordercolor=accent,
                     font=font(10, "bold"))
     style.map("Primary.TButton", background=[("disabled", panel_color), ("pressed", "#2dd4bf"),
                                              ("active", "#99f6e4")],
-              foreground=[("disabled", "#5d6f8b")])
+              foreground=[("disabled", "#5d6f8b")], bordercolor=[("disabled", border)])
     style.configure("TCheckbutton", background=panel_color, foreground=ink, indicatorbackground=field,
                     indicatorforeground=accent, padding=(0, 3))
     style.map("TCheckbutton", background=[("active", panel_color)],

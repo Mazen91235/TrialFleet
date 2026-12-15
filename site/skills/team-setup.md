@@ -69,3 +69,5 @@ if __name__ == "__main__":
 ```
 
 `run` writes `result.json` atomically and rejects metrics that aren't finite. It reports CUDA or host out-of-memory errors as `oom`, so the worker lowers its slot count and retries. `trial.environment(reason)` reports missing tools or drivers without blaming the setting. When the function returns, verification runs are marked `validated`. Call `trial.fail(reason)` for correctness failures.
+
+Worker JSON supports an optional env object, wsl_distribution on Windows, and cleanup paths or globs relative to the trial directory. Configure and approve the actual evaluator locally. After the Coordinator accepts a result, cleanup preserves logs, result metadata and final artifacts. Keep the worker spool through disconnects so a saved worker test can be sent on reconnect.

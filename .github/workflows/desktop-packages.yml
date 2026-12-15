@@ -45,6 +45,8 @@ jobs:
             $process = Start-Process -FilePath ".build/windows-x64/bundles/$exe" -ArgumentList $flag -PassThru -Wait
             if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           }
+          $dashboard = Start-Process -FilePath '.build/windows-x64/bundles/trialfleet-coordinator/trialfleet-coordinator.exe' -WindowStyle Hidden -Wait -PassThru -ArgumentList '--gui-smoke --port 0 --campaign campaigns/ppa-clock-probe.json --db .build/dashboard.sqlite --workers-db .build/dashboard-workers.sqlite'
+          if ($dashboard.ExitCode -ne 0) { exit $dashboard.ExitCode }
           $env:TRIALFLEET_TEST_WORKER_ENGINE = '.build/windows-x64/bundles/trialfleet-worker/engine/worker-engine/worker-engine.exe'
           python -m unittest discover -s tests -p test_desktop.py
       - if: runner.os == 'Linux'
@@ -52,6 +54,7 @@ jobs:
           export TRIALFLEET_HOME="$RUNNER_TEMP/trialfleet-smoke"
           timeout 20s xvfb-run -a .build/linux-x64/bundles/trialfleet-coordinator/trialfleet-coordinator --launcher-smoke
           timeout 20s xvfb-run -a .build/linux-x64/bundles/trialfleet-worker/trialfleet-worker --gui-smoke
+          timeout 25s xvfb-run -a .build/linux-x64/bundles/trialfleet-coordinator/trialfleet-coordinator --gui-smoke --port 0 --campaign campaigns/ppa-clock-probe.json --db "$RUNNER_TEMP/dashboard.sqlite" --workers-db "$RUNNER_TEMP/dashboard-workers.sqlite"
           TRIALFLEET_TEST_WORKER_ENGINE=.build/linux-x64/bundles/trialfleet-worker/engine/worker-engine/worker-engine python -m unittest discover -s tests -p test_desktop.py
       - uses: actions/upload-artifact@v4
         with:

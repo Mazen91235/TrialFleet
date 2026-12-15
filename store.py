@@ -9,6 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from runtime_config import DEFAULT_TIMING
 from search import candidate_list, contains, encode, fingerprint, propose, score, vector, violations
 
 SCHEMA = """
@@ -55,7 +56,8 @@ def campaign_key(campaign):
     return fingerprint({name: value for name, value in campaign.items() if name not in DISPLAY_KEYS})
 
 class Store:
-    def __init__(self, path, campaign, clock=time.time, lease_seconds=95, workers_path=None, policy=None, timing=None):
+    def __init__(self, path, campaign, clock=time.time, lease_seconds=DEFAULT_TIMING["lease_seconds"],
+                 workers_path=None, policy=None, timing=None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_path = Path(workers_path).resolve() if workers_path is not None else None
@@ -69,7 +71,7 @@ class Store:
         self.clock = clock
         self.timing = timing
         self.lease_seconds = timing["lease_seconds"] if timing else lease_seconds
-        self.offline_seconds = timing["offline_seconds"] if timing else 15
+        self.offline_seconds = timing["offline_seconds"] if timing else DEFAULT_TIMING["offline_seconds"]
         spec = campaign.get("qualification")
         self.baseline = fingerprint([campaign["adapter"], spec]) if spec else ""
         # Finite spaces are listed once. Continuous or very large spaces are sampled by the policy.
@@ -120,6 +122,8 @@ class Store:
         with self.transaction() as db:
             if value is not None:
                 db.execute("UPDATE settings SET value=? WHERE name=?", (str(int(value)), name))
+                if name == "paused" and not value and self.clock_probe:
+                    self.fill_clock_pool(db)
             return db.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()[0] == "1"
 
     def import_workers(self, db):
@@ -229,7 +233,9 @@ class Store:
                 rows = db.execute(f"SELECT * FROM {schema}.attempts WHERE status='running' AND device=?",
                                   (device,)).fetchall()
             else:
-                rows = db.execute(f"SELECT * FROM {schema}.attempts WHERE status='running' AND expires<=?",
+                rows = db.execute(f"""SELECT a.* FROM {schema}.attempts a
+                                  JOIN {schema}.trials t ON t.id=a.trial
+                                  WHERE a.status='running' AND a.expires<=? AND t.phase!='qualify'""",
                                   (expires,)).fetchall()
             for row in rows:
                 yield schema, row
@@ -248,6 +254,45 @@ class Store:
         for schema, row in self.active_attempts(db, expires=self.clock()):
             self.close_attempt(db, schema, row, "expired", {"reason": "lease expired"}, retry=True)
 
+    @property
+    def clock_probe(self):
+        return (self.campaign["adapter"] == "ppa" and set(self.campaign["space"]) == {"CLOCK_PERIOD"}
+                and self.candidates and not self.campaign.get("screen") and self.policy is None)
+
+    def fill_clock_pool(self, db):
+        known = {row["params"]["CLOCK_PERIOD"] for row in self.read_trials(db, include_qualifications=False)}
+        for _, candidate in sorted(self.candidates, key=lambda item: item[1]["CLOCK_PERIOD"], reverse=True):
+            if len(known) >= self.campaign["budget"]:
+                break
+            clock = candidate["CLOCK_PERIOD"]
+            if clock not in known:
+                db.execute("INSERT INTO trials(key,params,phase,status) VALUES (?,?,'verify','queued')",
+                           (fingerprint([candidate, "verify"]), encode(candidate)))
+                known.add(clock)
+
+    def prune_faster_clocks(self, db, row, result):
+        checks = result.get("checks")
+        if not self.clock_probe or result.get("reason") != "Course signoff checks failed" or not isinstance(checks, dict):
+            return
+        slack = checks.get("setup_ws_tt")
+        counts = ("magic_drc", "klayout_drc", "lvs", "antenna_nets", "xor", "route_drc")
+        hold = checks.get("hold_ws_tt")
+        if (type(slack) not in (int, float) or not math.isfinite(slack) or slack >= 0
+                or type(hold) not in (int, float) or hold < 0 or any(checks.get(key) != 0 for key in counts)):
+            return
+        period = json.loads(db.execute("SELECT params FROM trials WHERE id=?", (row["trial"],)).fetchone()[0])["CLOCK_PERIOD"]
+        self.fill_clock_pool(db)
+        reason = {"reason": f"Pruned by clock-probe policy after {period:g} ns failed setup timing ({slack:g} ns slack).",
+                  "source_attempt": row["id"]}
+        for trial in self.read_trials(db, include_qualifications=False):
+            if trial["params"]["CLOCK_PERIOD"] >= period or trial["status"] not in ("queued", "running"):
+                continue
+            active = db.execute("SELECT * FROM attempts WHERE trial=? AND status='running'", (trial["id"],)).fetchone()
+            if active:
+                self.close_attempt(db, "main", active, "pruned", reason)
+            else:
+                db.execute("UPDATE trials SET status='failed', result=? WHERE id=?", (encode(reason), trial["id"]))
+
     def remove(self, device):
         with self.transaction() as db:
             self.disable(db, device, "device removed")
@@ -262,7 +307,7 @@ class Store:
         for storage, row in self.active_attempts(db, device=device):
             self.close_attempt(db, storage, row, "revoked", {"reason": reason}, retry=True)
 
-    def poll(self, device, health, leases):
+    def poll(self, device, health, leases, saved_tests=()):
         now = self.clock()
         registry = self.registry
         with self.transaction() as db:
@@ -272,6 +317,17 @@ class Store:
                 return {"cancel": leases, "offer": None, "revoked": True}
             db.execute(f"UPDATE {registry}.devices SET seen=?, health=? WHERE id=?", (now, encode(health), device))
             db.execute(f"DELETE FROM {registry}.reconnect_requests WHERE device=?", (device,))
+            qualification = self.latest_qualification(db, device) if self.campaign.get("qualification") else None
+            if qualification and qualification["status"] == "failed" and saved_tests:
+                expired = db.execute(f"""SELECT id FROM {registry}.attempts
+                    WHERE trial=? AND device=? AND status='expired' ORDER BY started DESC LIMIT 1""",
+                    (qualification["id"], device)).fetchone()
+                if expired and expired["id"] in saved_tests:
+                    db.execute(f"""UPDATE {registry}.attempts SET status='running', ended=NULL, result=NULL
+                                   WHERE id=?""", (expired["id"],))
+                    db.execute(f"""UPDATE {registry}.trials SET status='running', result=NULL WHERE id=?""",
+                               (qualification["id"],))
+                    self.message(db, expired["id"], "Resumed upload of saved worker test.", registry)
             active = {item["id"]: schema for schema, item in self.active_attempts(db, device=device)}
             for lease in active.keys() & set(leases):
                 db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
@@ -282,11 +338,15 @@ class Store:
                 reply["timing"] = self.timing
             spec = self.campaign.get("qualification")
             qualification = self.latest_qualification(db, device) if spec else None
+            if spec:
+                reply["verified"] = bool(qualification and qualification["status"] == "passed")
+                reply["qualification_lease"] = next((item["id"] for schema, item in self.active_attempts(db, device=device)
+                    if schema == registry and qualification and item["trial"] == qualification["id"]), None)
             testing = qualification is not None and qualification["status"] == "queued"
             limits_config = self.campaign | spec if testing else self.campaign
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
-            if (cancel or "workers" in active.values() or len(active) >= slots or
+            if (cancel or reply.get("qualification_lease") or len(active) >= slots or
                 self.campaign["adapter"] not in health.get("adapters", []) or
                 health.get("memory_free_mb", 0) < limits_config["memory_mb"] or
                 health.get("disk_free_mb", 0) < limits_config["disk_mb"] or
@@ -489,6 +549,8 @@ class Store:
                     status = "failed"
             retry = status in {"oom", "interrupted", "environment"}
             self.close_attempt(db, schema, row, status, result, retry)
+            if status == "failed" and not qualification:
+                self.prune_faster_clocks(db, row, result)
             if status == "oom":
                 db.execute(f"UPDATE {self.registry}.devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
             if status == "environment" and not qualification:

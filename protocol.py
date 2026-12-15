@@ -1,11 +1,15 @@
 """Outbound worker API. Bind plain HTTP to loopback or configure TLS."""
 import base64
+import functools
+import http.client
 import io
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,7 +64,10 @@ def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
                     raise ValueError("Invalid request length")
                 data = json.loads(self.rfile.read(size))
                 if self.path == "/poll":
-                    result = store.poll(device, data["health"], data["leases"])
+                    saved = data.get("saved_tests", [])
+                    if not isinstance(saved, list) or len(saved) > 64 or not all(isinstance(key, str) for key in saved):
+                        raise ValueError("Invalid saved worker tests")
+                    result = store.poll(device, data["health"], data["leases"], saved)
                 elif self.path == "/reconnect":
                     result = {"retry": store.reconnect_requested(device)}
                 elif self.path == "/chunk":
@@ -102,7 +109,7 @@ class Client:
             raise ValueError("The WSL bridge requires a Windows Python executable and http://127.0.0.1")
         context = ssl.create_default_context(cafile=ca)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                                  urllib.request.HTTPSHandler(context=context),
+                                                  TunnelHTTPSHandler(context=context),
                                                   RejectRedirects())
 
     def call(self, operation, **data):
@@ -141,6 +148,50 @@ class RejectRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "Coordinator redirected a credentialed request",
                                      headers, fp)
+
+
+@functools.lru_cache(maxsize=32)
+def tunnel_addresses(host, _minute):
+    query = urllib.parse.urlencode({"name": host, "type": "A"})
+    request = urllib.request.Request("https://cloudflare-dns.com/dns-query?" + query,
+                                     headers={"Accept": "application/dns-json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirects())
+    with opener.open(request, timeout=3) as response:
+        answer = json.loads(response.read(16384))
+    addresses = [ipaddress.IPv4Address(row["data"]) for row in answer.get("Answer", []) if row["type"] == 1]
+    return [str(ip) for ip in addresses if ip.is_global]
+
+
+def connect_tunnel(address, timeout, source_address):
+    try:
+        return socket.create_connection(address, timeout, source_address)
+    except socket.gaierror as initial:
+        host, port = address
+        try:
+            addresses = tunnel_addresses(host, int(time.monotonic() // 60))
+        except (OSError, ValueError, KeyError, TypeError):
+            raise initial
+        for ip in addresses:
+            try:
+                return socket.create_connection((ip, port), timeout, source_address)
+            except OSError:
+                continue
+        raise initial
+
+
+class TunnelHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        host = urllib.parse.urlsplit(req.full_url).hostname
+        if not host or not host.endswith(".trycloudflare.com"):
+            return super().https_open(req)
+
+        def connection(address, **options):
+            # Change only the TCP address on DNS failure. HTTPS keeps the original hostname for TLS.
+            https = http.client.HTTPSConnection(address, **options)
+            https._create_connection = connect_tunnel
+            return https
+
+        return self.do_open(connection, req, context=self._context)
 
 
 WINDOWS_LOOPBACK = """

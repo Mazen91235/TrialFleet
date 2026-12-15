@@ -1,0 +1,8 @@
+{
+  "adapter": "ppa",
+  "argv": ["python3", "/absolute/path/to/TrialFleet/evaluate.py", "ppa"],
+  "env": {
+    "AGENT_PPA_REPO": "/absolute/path/to/Systolic-Convolution-Accelerator"
+  },
+  "cleanup": ["source/config/runs/ppa_*"]
+}

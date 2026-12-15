@@ -72,7 +72,11 @@ def tools():
         raise EnvironmentError("LibreLane is unavailable. Set LIBRELANE_SHELL or add librelane to PATH")
 
     def output(cmd):
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()[-4000:]
+            raise EnvironmentError(f"{shlex.join(cmd)} exited with status {result.returncode}" +
+                                   (f":\n{detail}" if detail else ""))
         return result.stdout + result.stderr
 
     try:
