@@ -9,19 +9,173 @@ import unittest
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import worker_app
 from desktop_updates import available_update
+from internet_tunnel import InternetTunnel, QUICK_URL, ready as internet_origin_ready
 from protocol import server
 from search import load_campaign
 from store import Store
-from worker_app import attempt_rows, best_local, launch_worker, safe_read, tail
+from worker_app import (attempt_rows, best_local, free_local_attempt_storage, launch_worker,
+                        local_ppa_run, safe_read, tail)
+from worker import cleanup_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopTests(unittest.TestCase):
+    def test_configured_cleanup_keeps_logs_result_and_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            generated = root / "build" / "run"
+            generated.mkdir(parents=True)
+            (generated / "flow.log").touch()
+            (generated / "temporary.gds").touch()
+            for name in ("request.json", "result.json", "artifact.tar.gz", "output.log"):
+                (root / name).touch()
+            cleanup_run(root, ["*"])
+            self.assertFalse((generated / "temporary.gds").exists())
+            self.assertTrue((generated / "flow.log").exists())
+            self.assertTrue(all((root / name).is_file() for name in
+                                ("request.json", "result.json", "artifact.tar.gz", "output.log")))
+
+    def test_managed_tunnel_uses_saved_hostname_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory, patch("internet_tunnel.threading.Thread"):
+            root = Path(directory)
+            config = root / "internet"
+            config.mkdir()
+            origin = "https://coordinator.example.invalid"
+            (config / "managed.json").write_text(json.dumps({"url": origin, "token": "fixture-token"}))
+            with patch.dict(os.environ, {"TRIALFLEET_TUNNEL_URL": "", "TRIALFLEET_TUNNEL_TOKEN": ""}), \
+                 patch("internet_tunnel.installed_helper", return_value=root / "cloudflared"), \
+                 patch("internet_tunnel.spawn_child") as spawn, patch("internet_tunnel.ready", return_value=True), \
+                 patch("internet_tunnel.stop_child"):
+                spawn.return_value.poll.return_value = None
+                for _ in range(2):
+                    tunnel = InternetTunnel(8765, root)
+                    tunnel.start()
+                    self.assertEqual(tunnel.endpoint, origin)
+                    self.assertEqual(spawn.call_args.args[0][-1], "run")
+                    self.assertEqual(spawn.call_args.kwargs["env"]["TUNNEL_TOKEN"], "fixture-token")
+                    tunnel.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows WSL launcher")
+    def test_custom_worker_runs_entire_engine_in_selected_wsl_distribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            credential = root / "device.token"
+            credential.touch()
+            evaluator = root / "worker.json"
+            evaluator.write_text(json.dumps({"adapter": "example", "argv": ["python3", "/home/team/evaluate.py"],
+                                             "wsl_distribution": "Ubuntu-24.04",
+                                             "env": {"DATASET": "/home/team/dataset"}, "cleanup": ["build/*"]}))
+            settings = dict(mode="Custom", evaluator=str(evaluator), slots="1", threads="2", ca="",
+                            repo="", state="/home/team/spool", bridge=False, credential=str(credential),
+                            endpoint="http://127.0.0.1:8765")
+            with patch("worker_app.wsl_host_volume", return_value=None), \
+                 patch("worker_app.wsl_output", side_effect=lambda distro, app, flag, direction, path:
+                       str(root / "spool") if direction == "-w" else "/mnt/c/files/" + Path(path).name), \
+                 patch("worker_app.spawn_child") as spawn:
+                launch_worker(settings, root, "wsl")
+            argv = spawn.call_args.args[0]
+            self.assertEqual(argv[:4], ["wsl.exe", "--distribution", "Ubuntu-24.04", "--exec"])
+            self.assertIn("/mnt/c/files/worker.py", argv)
+            self.assertIn("DATASET=/home/team/dataset", argv)
+            self.assertEqual(argv[-5:], ["--adapter-name", "example", "--adapter-command",
+                                          "python3", "/home/team/evaluate.py"])
+
+    def test_free_local_storage_keeps_result_and_requires_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lease = "a" * 32
+            folder = root / lease
+            run = folder / "source" / "config" / "runs" / ("ppa_" + lease[:12])
+            run.mkdir(parents=True)
+            (run / "flow-output").write_text("working files")
+            (folder / "output.log").write_text("log")
+            (folder / "flow.log").write_text("flow log")
+            (folder / "artifact.tar.gz").write_bytes(b"artifact")
+            (folder / "request.json").write_text(json.dumps({"lease": lease, "adapter": "ppa"}))
+            (folder / "result.json").write_text('{"status": "passed"}')
+            ack = folder / "ack.json"
+            self.assertIsNone(local_ppa_run(root, lease, []))
+            ack.write_text('{"accepted": false}')
+            self.assertIsNone(local_ppa_run(root, lease, []))
+            ack.write_text('{"accepted": true, "status": "passed"}')
+            status = root / "desktop-test.json"
+            status.write_text(json.dumps({"active": [lease]}))
+            free_local_attempt_storage(root, lease, "desktop-test")
+            self.assertTrue(run.is_dir())
+            status.write_text('{"active": []}')
+            free_local_attempt_storage(root, lease, "desktop-test")
+            free_local_attempt_storage(root, lease, "desktop-test")
+            self.assertFalse(run.exists())
+            self.assertEqual({p.name for p in folder.iterdir()},
+                             {"source", "output.log", "flow.log", "artifact.tar.gz",
+                              "request.json", "result.json", "ack.json"})
+            self.assertIsNone(local_ppa_run(root, "../outside", []))
+
+    def test_packaged_linux_worker_engine_inherits_host_library_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            credential = folder / "device.token"
+            credential.write_text("fixture")
+            settings = dict(mode="Mock", slots="1", threads="4", ca="", repo="", state="",
+                            credential=str(credential), endpoint="http://127.0.0.1:8765")
+            for original in (None, "/host/lib"):
+                env = {"LD_LIBRARY_PATH": "/trialfleet-worker/_internal"}
+                if original is not None:
+                    env["LD_LIBRARY_PATH_ORIG"] = original
+                with self.subTest(original=original), patch.dict(os.environ, env, clear=True), \
+                     patch.object(worker_app, "FROZEN", True), patch.object(worker_app.sys, "platform", "linux"), \
+                     patch("worker_app.spawn_child") as spawn:
+                    launch_worker(settings, folder, "test-library-path")
+                child = spawn.call_args.kwargs["env"]
+                self.assertEqual(child.get("LD_LIBRARY_PATH"), original)
+                self.assertNotIn("LD_LIBRARY_PATH_ORIG", child)
+                self.assertEqual(child["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+    def test_internet_tunnel_keeps_checking_an_allocated_address(self):
+        endpoint = "https://slow-tunnel.trycloudflare.com"
+        process = Mock()
+        process.poll.return_value = None
+
+        def launch(_command, *, stdout, **_kwargs):
+            stdout.write((endpoint + "\n").encode())
+            stdout.flush()
+            return process
+
+        with tempfile.TemporaryDirectory() as directory, patch("internet_tunnel.threading.Thread"):
+            folder = Path(directory)
+            with patch.dict(os.environ, {"TRIALFLEET_TUNNEL_URL": "", "TRIALFLEET_TUNNEL_TOKEN": ""}):
+                tunnel = InternetTunnel(8765, home=folder)
+                with patch("internet_tunnel.installed_helper", return_value=folder/"cloudflared"), \
+                     patch("internet_tunnel.spawn_child", side_effect=launch), \
+                     patch("internet_tunnel.ready", side_effect=[False, False, True]) as probe, \
+                     patch.object(tunnel.stop, "wait"):
+                    tunnel.start()
+            self.assertEqual(tunnel.endpoint, endpoint)
+            self.assertIsNone(tunnel.error)
+            self.assertEqual(probe.call_count, 3)
+
+    def test_internet_origin_probe_requires_the_trialfleet_worker_api(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            folder = Path(directory)
+            store = Store(folder / "results.sqlite", load_campaign(ROOT / "campaigns/mock.json"),
+                          workers_path=folder / "workers.sqlite")
+            with server(store, port=0) as http:
+                thread = threading.Thread(target=http.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(internet_origin_ready(f"http://127.0.0.1:{http.server_port}"))
+                finally:
+                    http.shutdown()
+                    thread.join()
+        url = "https://wonderful-example.trycloudflare.com"
+        self.assertEqual(QUICK_URL.search(f"Your tunnel is available at {url} |").group(), url)
+        self.assertIsNone(QUICK_URL.search(url + ".example.com"))
+
     def test_local_policy_uses_configured_candidates_and_cannot_repeat_a_trial(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             config = load_campaign(ROOT / "campaigns/mock.json")

@@ -53,10 +53,12 @@ def main():
         ("qualification", "Worker test JSON (optional)", "open"),
     )):
         add_field(fields, index, title, variables[key], kind)
-    remote = tk.BooleanVar(value=saved.get("remote", False))
-    ttk.Checkbutton(fields, variable=remote, text="Let workers on other computers connect").grid(
-        row=5, column=1, sticky="w", pady=(10, 0))
-    ttk.Label(fields, text="Sets up secure HTTPS automatically. Leave it off if every worker runs on this computer.",
+    previous_network = "Local network" if saved.get("remote") else "This computer"
+    network = tk.StringVar(value=saved.get("network") or previous_network)
+    ttk.Label(fields, text="Worker connections").grid(row=5, column=0, sticky="w", pady=(10, 0))
+    ttk.Combobox(fields, textvariable=network, values=("This computer", "Local network", "Internet"),
+                 state="readonly").grid(row=5, column=1, sticky="w", pady=(10, 0))
+    ttk.Label(fields, text="Internet starts a Cloudflare HTTPS tunnel and puts its address in each join code.",
               style="Muted.TLabel", wraplength=560).grid(row=6, column=1, sticky="w")
     timing_values = {key: tk.StringVar(value=", ".join(map(str, value)) if isinstance(value, list) else str(value))
                      for key, value in timing.items()}
@@ -98,9 +100,11 @@ def main():
                     "Run local Python policy", "This Python file will run with your account's access. "
                     "Continue with this file?", parent=window):
                 return
-            write(settings, values | {"remote": remote.get()})
+            write(settings, values | {"remote": network.get() == "Local network", "network": network.get()})
             write(connection_settings, updated_timing)
-            if remote.get():
+            if network.get() == "Internet":
+                values.update(bind="127.0.0.1", cert="", key="", internet=True)
+            elif network.get() == "Local network":
                 if not values["cert"]:
                     cert, key = ensure_certificate(home / "tls")
                     values.update(cert=str(cert), key=str(key))
@@ -160,10 +164,9 @@ def main():
             "real work. Campaigns can name one themselves.")),
         Step(section="Network", title="Workers on other computers?", target=lambda: row(fields, 5) + row(fields, 6),
              side="below", body=(
-            "Tick this when any worker runs on a **different computer**. TrialFleet then listens on your network "
-            "over HTTPS with a certificate it makes for you. Nothing to configure.\n\n"
-            "Leave it off when everything runs on this computer, like the demo. If Windows asks about network "
-            "access, choose **Allow**.")),
+            "Choose **Local network** for workers on your LAN or VPN. Choose **Internet** to give workers "
+            "on other networks a join code with a tunnel address. For a demo on one machine, choose "
+            "**This computer**.")),
         Step(section="Settings", title="Connection settings", before=lambda: tabs.select(settings_tab),
              target=lambda: settings_tab, side="below", pad=0, body=(
             "Port, your own TLS certificate, how often workers check in and when they count as offline. "
@@ -189,7 +192,10 @@ def main():
     mark_ready()
     window.mainloop()
     if selection:
+        internet = selection.pop("internet", False)
         argv = [value for key, item in selection.items() if item for value in ("--" + key.replace("_", "-"), item)]
+        if internet:
+            argv.append("--internet")
         argv += ["--runtime-settings", str(connection_settings)]
         try:
             app.main(argv)

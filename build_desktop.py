@@ -47,7 +47,7 @@ def native(feed, public_key=None):
             (bundle / "_internal" / "update-feed.txt").write_text(feed + "\n", encoding="utf-8")
         if public_key:
             shutil.copy2(public_key, bundle / "_internal" / "release-public.pem")
-        if product == "worker" and os.name == "nt":
+        if product == "worker":
             source = bundle / "_internal" / "worker-source"
             source.mkdir()
             for file in SOURCE_FILES:

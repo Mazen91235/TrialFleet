@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 from protocol import Client
 from runtime_config import DEFAULT_TIMING, validate_timing
 from telemetry import Sampler
-from desktop_runtime import FROZEN
+from desktop_runtime import FROZEN, SleepGuard
 
 ROOT = Path(__file__).resolve().parent
 BACKOFF = tuple(DEFAULT_TIMING["backoff_seconds"])
@@ -107,9 +108,36 @@ def locked(root, filename="worker.lock"):
         yield
 
 
+def cleanup_run(folder, patterns):
+    protected = {"request.json", "result.json", "ack.json", "process.json", "artifact.tar.gz", "ppa.json"}
+    def preserved(path):
+        name = path.name.casefold()
+        return name in protected or name.endswith((".log", "-offset.json", "-closed.json"))
+
+    for pattern in patterns:
+        for path in sorted(folder.glob(pattern), key=lambda item: len(item.parts), reverse=True):
+            if path == folder or not path.exists() or path.resolve() != path or preserved(path):
+                continue
+            if path.is_dir():
+                visited = []
+                for current, directories, files in os.walk(path, followlinks=False):
+                    directory = Path(current)
+                    directories[:] = [name for name in directories if (directory / name).resolve() == directory / name]
+                    visited.append(directory)
+                    for name in files:
+                        item = directory / name
+                        if not preserved(item):
+                            item.unlink(missing_ok=True)
+                for directory in reversed(visited):
+                    with contextlib.suppress(OSError):
+                        directory.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+
+
 class Worker:
     def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF,
-                 status_file=None, stop_file=None, gpu_ids=None):
+                 status_file=None, stop_file=None, gpu_ids=None, cleanup=(), host_storage=None):
         self.client = client
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -126,9 +154,12 @@ class Worker:
         self.stop_file = stop_file
         self.health = {}
         self.timing = None
+        self.verified = None
         self.timing_path = self.root / "connection-policy.json"
         self.gpu_ids = gpu_ids
         self.gpu_jobs = {}
+        self.cleanup = cleanup
+        self.host_storage = host_storage
 
     def apply_timing(self, settings, persist=True):
         timing = validate_timing(settings)
@@ -142,10 +173,12 @@ class Worker:
     def publish_status(self, state, message="", retry_at=None):
         if self.status_file:
             write(self.status_file, {"state": state, "message": message, "retry_at": retry_at,
-                                     "updated": time.time(), "health": self.health, "active": list(self.jobs)})
+                                     "updated": time.time(), "health": self.health, "active": list(self.jobs),
+                                     "verified": self.verified})
 
     def sample_health(self, pids):
-        self.health = self.sampler.sample(self.root, pids, list(self.commands), self.limit, self.threads)
+        self.health = self.sampler.sample(self.root, pids, list(self.commands), self.limit, self.threads,
+                                          host_storage=self.host_storage)
         self.health["gpu_slots_free"] = len(self.free_gpus())
         return self.health
 
@@ -237,6 +270,8 @@ class Worker:
                 if log_done:
                     reply = self.client.call("finish", lease=folder.name, result=result)
                     write(folder / "ack.json", reply)
+                    if reply.get("accepted"):
+                        cleanup_run(folder, self.cleanup)
         except (OSError, urllib.error.URLError) as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
                 print(f"Evidence rejected for {folder.name}: {exc.read().decode()}", flush=True)
@@ -254,6 +289,20 @@ class Worker:
             thread = threading.Thread(target=target, args=(folder,), daemon=True)
             self.reports[folder.name] = thread
             thread.start()
+
+    def saved_tests(self):
+        candidates = []
+        for file in self.root.glob("*/result.json"):
+            folder = file.parent
+            try:
+                if (read(folder / "request.json").get("qualification") is True
+                        and read(file).get("status") == "passed" and (folder / "artifact.tar.gz").is_file()
+                        and (not (folder / "ack.json").exists()
+                             or read(folder / "ack.json").get("accepted") is not True)):
+                    candidates.append((file.stat().st_mtime, folder.name))
+            except (OSError, ValueError):
+                continue
+        return [lease for _, lease in sorted(candidates, reverse=True)[:64]]
 
     def upload_running(self, folder):
         with contextlib.suppress(OSError, urllib.error.URLError):
@@ -274,6 +323,7 @@ class Worker:
 
     def run(self):
         failures, poll_at = 0, 0
+        sleep_guard = SleepGuard()
         valid_until = 0
         check_reconnect_at = 0
         with locked(self.root):
@@ -286,9 +336,11 @@ class Worker:
                 while not self.stop.is_set() and not (self.stop_file and self.stop_file.exists()):
                     now = time.monotonic()
                     self.reap()
+                    sleep_guard.set(self.jobs)
                     if now >= valid_until:
                         for lease in list(self.jobs):
-                            self.interrupt(lease, "interrupted", "Coordinator lease could not be renewed")
+                            if not read(self.root / lease / "request.json").get("qualification"):
+                                self.interrupt(lease, "interrupted", "Coordinator lease could not be renewed")
                     if failures and check_reconnect_at <= now < poll_at:
                         # This read-only check leaves leases and dispatch alone until a full poll.
                         with contextlib.suppress(OSError):
@@ -306,7 +358,17 @@ class Worker:
                             # A finished attempt also needs its lease renewed while its archive uploads.
                             pending = [file.parent.name for file in self.root.glob("*/result.json")
                                        if not (file.parent / "ack.json").exists()]
-                            reply = self.client.call("poll", health=health, leases=list(set(pids) | set(pending)))
+                            reply = self.client.call("poll", health=health, leases=list(set(pids) | set(pending)),
+                                                     saved_tests=self.saved_tests())
+                            if (recovery := reply.get("qualification_lease")) and re.fullmatch(r"[0-9a-f]{32}", recovery):
+                                folder = self.root / recovery
+                                ack = folder / "ack.json"
+                                (folder / "artifact-closed.json").unlink(missing_ok=True)
+                                if ack.exists() and read(ack).get("accepted") is not True:
+                                    ack.unlink(missing_ok=True)
+                            if reply.get("verified") and not self.verified:
+                                print("Coordinator verified this worker.", flush=True)
+                            self.verified = reply.get("verified")
                             if reply.get("timing"):
                                 self.apply_timing(reply["timing"])
                             for lease in reply["cancel"]:
@@ -341,6 +403,7 @@ class Worker:
                         self.report_ready()
                     self.stop.wait(min(self.interval, 0.5))
             finally:
+                sleep_guard.set(False)
                 stopped = list(self.jobs)
                 for lease in stopped:
                     self.interrupt(lease, "interrupted", "Worker stopped")
@@ -368,11 +431,13 @@ def main(argv=None):
     parser.add_argument("--windows-relay", help=argparse.SUPPRESS)
     parser.add_argument("--status-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--stop-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--host-storage", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--state", default="worker-state")
     parser.add_argument("--adapter", choices=("mock", "ppa"), default="mock")
     parser.add_argument("--adapter-command", nargs=argparse.REMAINDER,
                         help="Trusted evaluator argv on this worker, including flags. Put this option last.")
     parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")
+    parser.add_argument("--cleanup-json", default="[]", help="JSON list of disposable trial-relative paths or globs")
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--gpus", help="Comma-separated GPU indices this worker may use, such as 0,1. "
@@ -380,6 +445,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.slots < 1 or args.threads < 1 or bool(args.adapter_command) != bool(args.adapter_name):
         parser.error("Provide positive threads/slots and both custom adapter arguments together")
+    try:
+        cleanup = json.loads(args.cleanup_json)
+        if not isinstance(cleanup, list) or any(not isinstance(pattern, str) or not pattern
+            or any(part in ("", ".", "..") for part in pattern.split("/"))
+            or ":" in pattern or "\\" in pattern for pattern in cleanup):
+            raise ValueError()
+    except ValueError:
+        parser.error("Cleanup must be a list of safe trial-relative paths or glob patterns")
     try:
         gpu_ids = None if args.gpus is None else [int(item) for item in args.gpus.split(",") if item.strip()]
     except ValueError:
@@ -390,7 +463,7 @@ def main(argv=None):
                            args.windows_python, args.windows_relay),
                     args.state, {args.adapter_name or args.adapter: command},
                     limit=args.slots, threads=args.threads, status_file=args.status_file, stop_file=args.stop_file,
-                    gpu_ids=gpu_ids)
+                    gpu_ids=gpu_ids, cleanup=cleanup, host_storage=args.host_storage)
     signal.signal(signal.SIGTERM, lambda *_: worker.stop.set())
     try:
         worker.run()

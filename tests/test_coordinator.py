@@ -214,13 +214,61 @@ class CoordinatorTests(unittest.TestCase):
         retest = self.offer(health=health)
         self.now += 21
         self.assertIsNone(self.offer(health=health))
-        self.assertFalse(self.store.finish(self.first, retest["lease"], first)["accepted"])
+        first["artifact_sha"] = hashlib.sha256(b"baseline").hexdigest()
+        self.store.upload(self.first, retest["lease"], "artifact", 0, b"baseline")
+        self.assertEqual(self.store.finish(self.first, retest["lease"], first)["status"], "passed")
         self.store.queue_qualification(self.second)
         retry = self.offer(self.second, health=health)
         self.store.finish(self.second, retry["lease"], {"status": "environment", "reason": "tool missing"})
         self.assertIsNone(self.offer(self.second, health=health))
         self.store.queue_qualification(self.second)
         self.assertIsNotNone(self.offer(self.second, health=health))
+
+    def test_clock_pool_prunes_only_faster_trials_after_setup_failure(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        campaign.pop("qualification")
+        store = Store(self.root / "prune.sqlite", campaign, lambda: self.now)
+        first, _ = store.enroll("first")
+        second, _ = store.enroll("second")
+        health = dict(HEALTH, adapters=["ppa"], memory_free_mb=16000, disk_free_mb=16000)
+        store.setting("paused", False)
+        self.assertEqual([r["params"]["CLOCK_PERIOD"] for r in store.snapshot()[0]], [20, 18, 17])
+        slow = store.poll(first, health, [])["offer"]
+        fast = store.poll(second, health, [])["offer"]
+        checks = dict.fromkeys(("magic_drc", "klayout_drc", "lvs", "antenna_nets", "xor", "route_drc"), 0)
+        checks.update(setup_ws_tt=-1.2, hold_ws_tt=.1)
+        failed = {"status": "failed", "reason": "Course signoff checks failed", "checks": checks}
+        store.finish(first, slow["lease"], failed)
+        self.assertEqual(store.outcome(fast["lease"])["status"], "pruned")
+        self.assertEqual(store.poll(second, health, [fast["lease"]])["cancel"], [fast["lease"]])
+        self.assertIsNone(store.poll(second, health, [])["offer"])
+
+    def test_poll_recovers_only_authenticated_workers_latest_saved_test(self):
+        campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")
+        store = Store(self.root / "reconnect-test.sqlite", campaign, lambda: self.now, lease_seconds=20)
+        first, _ = store.enroll("first")
+        second, _ = store.enroll("second")
+        health = dict(HEALTH, adapters=["ppa"], memory_free_mb=16000, disk_free_mb=16000)
+        store.queue_qualification(first)
+        request = store.poll(first, health, [])["offer"]
+        lease = request["lease"]
+        self.now += 100
+        self.assertEqual(store.poll(first, health, [lease])["qualification_lease"], lease)
+        with store.transaction() as db:
+            row = db.execute("SELECT * FROM attempts WHERE id=?", (lease,)).fetchone()
+            store.close_attempt(db, "main", row, "expired", {"reason": "lease expired"})
+        self.assertIsNone(store.poll(second, health, [], [lease])["qualification_lease"])
+        reply = store.poll(first, health, [], [lease])
+        self.assertFalse(reply["verified"])
+        self.assertEqual(reply["qualification_lease"], lease)
+        self.assertIsNone(reply["offer"])
+        artifact = b"saved qualification"
+        store.upload(first, lease, "artifact", 0, artifact)
+        spec = campaign["qualification"]
+        result = dict(status="passed", validated=True, metrics=spec["exact_metrics"] | spec["relative_metrics"],
+                      artifact_sha=hashlib.sha256(artifact).hexdigest(), **spec["result_fields"])
+        self.assertEqual(store.finish(first, lease, result)["status"], "passed")
+        self.assertTrue(store.poll(first, health, [])["verified"])
 
     def test_legacy_workers_and_evidence_move_to_a_shared_registry(self):
         campaign = load_campaign(ROOT / "campaigns/ppa-clock-probe.json")

@@ -4,7 +4,7 @@ import sys
 
 import evaluate
 import worker
-from desktop_runtime import FROZEN
+from desktop_runtime import FROZEN, restore_linux_library_path
 from protocol import WINDOWS_LOOPBACK
 
 
@@ -17,10 +17,7 @@ def main():
     elif mode == "evaluate":
         # Restore the host library search path for the external course tools.
         if FROZEN and sys.platform.startswith("linux"):
-            original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
-            os.environ.pop("LD_LIBRARY_PATH", None)
-            if original:
-                os.environ["LD_LIBRARY_PATH"] = original
+            restore_linux_library_path(os.environ)
         evaluate.main(args)
     elif mode == "update":
         from update_install import run_update

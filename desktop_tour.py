@@ -140,7 +140,8 @@ class Tour:
             return
         self.active = True
         c = PALETTE
-        for _ in range(4):
+        # X11 without a compositor renders translucent windows as solid black.
+        for _ in range(4 if self.window.tk.call("tk", "windowingsystem") == "win32" else 0):
             shade = tk.Toplevel(self.window, bg="#000000")
             shade.title("TrialFleet tour shade")
             shade.overrideredirect(True)

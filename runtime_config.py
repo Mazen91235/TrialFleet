@@ -1,6 +1,6 @@
 """Coordinator connection policy shared with registered workers."""
 DEFAULT_TIMING = {
-    "lease_seconds": 95,
+    "lease_seconds": 300,
     "poll_seconds": 3,
     "offline_seconds": 15,
     "backoff_seconds": [30, 60, 120, 240, 480, 960, 1920],
