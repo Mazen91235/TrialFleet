@@ -192,6 +192,9 @@ def load_campaign(path, qualification_override=None):
 
 
 def validate_campaign(campaign):
+    log_limit = campaign.get("log_limit_mb", 512)
+    if type(log_limit) is not int or not 1 <= log_limit <= 65536:
+        raise ValueError("log_limit_mb must be an integer from 1 to 65536 MiB")
     if not campaign.get("adapter") or not campaign.get("objectives") or not campaign.get("space"):
         raise ValueError("Adapter, objectives and search space are required")
     if not isinstance(campaign["space"], dict):

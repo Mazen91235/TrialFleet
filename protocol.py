@@ -64,8 +64,9 @@ def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
                     raise ValueError("Invalid request length")
                 data = json.loads(self.rfile.read(size))
                 if self.path == "/poll":
-                    saved = data.get("saved_tests", [])
-                    if not isinstance(saved, list) or len(saved) > 64 or not all(isinstance(key, str) for key in saved):
+                    saved = data.get("saved_tests")
+                    if saved is not None and (not isinstance(saved, list) or len(saved) > 64
+                                              or not all(isinstance(key, str) for key in saved)):
                         raise ValueError("Invalid saved worker tests")
                     result = store.poll(device, data["health"], data["leases"], saved)
                 elif self.path == "/reconnect":

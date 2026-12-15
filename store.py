@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 
-DISPLAY_KEYS = frozenset({"score_label", "score_metric"})
+DISPLAY_KEYS = frozenset({"score_label", "score_metric", "log_limit_mb"})
+LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned"}
 
 
 def campaign_key(campaign):
@@ -219,6 +220,32 @@ class Store:
                        (trial, device, self.baseline))
             return self.trial_id(schema, trial)
 
+    def verify_worker(self, device):
+        spec = self.campaign.get("qualification")
+        if not spec:
+            raise ValueError("This campaign has no worker test to skip.")
+        schema = self.registry
+        with self.transaction() as db:
+            if not db.execute(f"SELECT 1 FROM {schema}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
+                raise ValueError("Select an enrolled device.")
+            latest = self.latest_qualification(db, device)
+            if latest and latest["status"] == "passed":
+                return self.trial_id(schema, latest["id"])
+            if latest and latest["status"] in ("queued", "running"):
+                reason = {"reason": "Qualification skipped by the Coordinator operator"}
+                for storage, attempt in self.active_attempts(db, device=device):
+                    if storage == schema and attempt["trial"] == latest["id"]:
+                        self.close_attempt(db, schema, attempt, "revoked", reason)
+                db.execute(f"UPDATE {schema}.trials SET status='failed', result=? WHERE id=?",
+                           (encode(reason), latest["id"]))
+            audit = encode({"status": "passed", "operator_verified": True, "at": self.clock()})
+            trial = db.execute(f"""INSERT INTO {schema}.trials(key,params,phase,status,result)
+                                VALUES (?,?,'qualify','passed',?)""",
+                               ("qualification:" + secrets.token_hex(16), encode(spec.get("params", {})), audit)).lastrowid
+            db.execute(f"INSERT INTO {schema}.qualifications(trial,device,baseline) VALUES (?,?,?)",
+                       (trial, device, self.baseline))
+            return self.trial_id(schema, trial)
+
     def trial_id(self, schema, trial):
         return f"Q-{trial}" if schema == "workers" else trial
 
@@ -307,7 +334,7 @@ class Store:
         for storage, row in self.active_attempts(db, device=device):
             self.close_attempt(db, storage, row, "revoked", {"reason": reason}, retry=True)
 
-    def poll(self, device, health, leases, saved_tests=()):
+    def poll(self, device, health, leases, saved_tests=None):
         now = self.clock()
         registry = self.registry
         with self.transaction() as db:
@@ -328,7 +355,8 @@ class Store:
                     db.execute(f"""UPDATE {registry}.trials SET status='running', result=NULL WHERE id=?""",
                                (qualification["id"],))
                     self.message(db, expired["id"], "Resumed upload of saved worker test.", registry)
-            active = {item["id"]: schema for schema, item in self.active_attempts(db, device=device)}
+            assigned = {item["id"]: (schema, item) for schema, item in self.active_attempts(db, device=device)}
+            active = {lease: schema for lease, (schema, _) in assigned.items()}
             for lease in active.keys() & set(leases):
                 db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
                            (now + self.lease_seconds, lease))
@@ -346,6 +374,14 @@ class Store:
             limits_config = self.campaign | spec if testing else self.campaign
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
+            if not cancel and saved_tests is not None:
+                for lease in active.keys() - set(leases) - set(saved_tests):
+                    schema, attempt = assigned[lease]
+                    trial = db.execute(f"SELECT id,params,phase FROM {schema}.trials WHERE id=?",
+                                       (attempt["trial"],)).fetchone()
+                    reply["offer"] = self.job_offer(dict(trial, params=json.loads(trial["params"])),
+                                                    lease, attempt["threads"], attempt["started"])
+                    return reply
             if (cancel or reply.get("qualification_lease") or len(active) >= slots or
                 self.campaign["adapter"] not in health.get("adapters", []) or
                 health.get("memory_free_mb", 0) < limits_config["memory_mb"] or
@@ -425,7 +461,11 @@ class Store:
                       VALUES (?,?,?,'running',?,?,?,?)""",
                    (lease, trial["id"], device, now, now + self.lease_seconds, slots, threads))
         db.execute(f"UPDATE {schema}.trials SET status='running' WHERE id=?", (trial["id"],))
-        offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads, assigned_at=now,
+        return self.job_offer(trial, lease, threads, now)
+
+    def job_offer(self, trial, lease, threads, started):
+        qualify = trial["phase"] == "qualify"
+        offer = dict(trial, adapter=self.campaign["adapter"], lease=lease, threads=threads, assigned_at=started,
                      objectives=self.campaign["objectives"], campaign=campaign_key(self.campaign),
                      timeout=self.duration(trial["phase"]), gpus=self.campaign.get("gpus", 0))
         if qualify:
@@ -484,9 +524,9 @@ class Store:
             if not row:
                 return {"offset": 0, "closed": True}
             artifact_cap = 512 if schema == "workers" else self.campaign.get("artifact_limit_mb", 512)
-            cap = (artifact_cap if kind == "artifact" else 64) * 1024**2
+            cap = (artifact_cap if kind == "artifact" else self.campaign.get("log_limit_mb", 512)) * 1024**2
             expected = row[column]
-            closed = kind == "artifact" and row["status"] != "running"
+            closed = kind == "artifact" and row["status"] != "running" and row["status"] not in LATE_ATTEMPT_STATES
             if closed or offset != expected or not data or offset + len(data) > cap:
                 return {"offset": expected, "closed": closed or offset + len(data) > cap}
             db.execute(f"INSERT INTO {schema}.chunks VALUES (?,?,?,?)", (lease, kind, offset, data))
@@ -508,9 +548,12 @@ class Store:
                     f"SELECT 1 FROM {self.registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone():
                 self.close_attempt(db, schema, row, "revoked", {"reason": "device removed"}, retry=True)
                 return {"accepted": False}
-            if row["status"] in ("expired", "revoked"):
-                self.message(db, lease, "Late outcome: " + encode(result)[:8000], schema)
-                return {"accepted": False}
+            if row["status"] in LATE_ATTEMPT_STATES:
+                message = "Late outcome: " + encode(result)
+                if not db.execute(f"SELECT 1 FROM {schema}.events WHERE attempt=? AND message=?",
+                                  (lease, message)).fetchone():
+                    self.message(db, lease, message, schema)
+                return {"accepted": False, "evidence_received": True, "status": row["status"]}
             if row["status"] != "running":
                 return {"accepted": True, "status": row["status"]}
             status = result.get("status")
