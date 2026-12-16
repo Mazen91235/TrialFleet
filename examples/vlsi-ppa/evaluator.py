@@ -299,7 +299,7 @@ def main(argv=None):
         raise SystemExit(verify_baseline(argument, Path(argv[2])))
     if mode == "smoke-flow":
         raise SystemExit(smoke_flow(argument))
-    request_file = Path(argument)
+    request_file = Path(argument).resolve()  # git archive runs in the clone, so paths must be absolute
     try:
         result = {"ppa": ppa}[mode](read(request_file), request_file.parent)
     except (EnvironmentError, OSError, subprocess.SubprocessError) as exc:
