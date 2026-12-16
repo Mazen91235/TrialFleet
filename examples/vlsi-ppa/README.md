@@ -27,6 +27,8 @@ In the coordinator app the headline card reads **Combined vs baseline**. Time, a
 
 The reported power is measured at the target clock. Across runs it scales almost exactly with 1/period: 19.50 mW at 25 ns and 28.66 mW at 17 ns. Energy is power × cycles × effective period, so a tighter target raises energy unless the effective period falls enough to pay for it. With the score's weights, each 1 ns cut in the target has to cut the effective period by about 0.45 ns to break even. The probe measured about 0.43 ns per ns (17.39, 13.69 and 12.40 ns effective at 25, 20 and 17 ns). Going below 17 ns is therefore close to neutral, and the flow campaign holds the clock fixed and tunes placement, synthesis and routing instead. The 17 ns point is the fastest verified clock. It is not a proven limit: setup slack was still 4.6 ns.
 
+The campaign tries only the area synthesis strategies (`default`, which is `AREA 0`, and `AREA 1`). On `dev` at 17 ns, `DELAY 0` gave 28% more standard-cell area and its synthesis netlist failed gate-level simulation with X output pixels, so every `DELAY 0` trial would spend a full flow and then fail. Check any new strategy or RTL revision first with the accelerator's `scripts/quick_gls.py`: about 10 minutes instead of 3 hours.
+
 ## Prepare the accelerator campaign
 
 The supplied campaign uses the completed `dev` revision `e88f905088d6398b7e7e3e898a2dea737873b1ca`. Every worker needs that commit in its own clone. Keep the clone and worker spool on the Linux filesystem when using WSL2. The desktop can run on Windows.
