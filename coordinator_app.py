@@ -58,7 +58,7 @@ def main():
     ttk.Label(fields, text="Worker connections").grid(row=5, column=0, sticky="w", pady=(10, 0))
     ttk.Combobox(fields, textvariable=network, values=("This computer", "Local network", "Internet"),
                  state="readonly").grid(row=5, column=1, sticky="w", pady=(10, 0))
-    ttk.Label(fields, text="Internet starts a Cloudflare HTTPS tunnel and puts its address in each join code.",
+    ttk.Label(fields, text="Internet connects through an HTTPS tunnel and puts the working address in each join code.",
               style="Muted.TLabel", wraplength=560).grid(row=6, column=1, sticky="w")
     timing_values = {key: tk.StringVar(value=", ".join(map(str, value)) if isinstance(value, list) else str(value))
                      for key, value in timing.items()}

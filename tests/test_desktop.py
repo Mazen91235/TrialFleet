@@ -162,10 +162,80 @@ class DesktopTests(unittest.TestCase):
                      patch("internet_tunnel.spawn_child", side_effect=launch), \
                      patch("internet_tunnel.ready", side_effect=[False, False, True]) as probe, \
                      patch.object(tunnel.stop, "wait"):
-                    tunnel.start()
+                    tunnel.run_provider("Cloudflare", folder, {})
             self.assertEqual(tunnel.endpoint, endpoint)
             self.assertIsNone(tunnel.error)
             self.assertEqual(probe.call_count, 3)
+
+    def test_temporary_tunnel_selects_first_reachable_provider_and_closes_losers(self):
+        origins = {"Cloudflare": "https://first.trycloudflare.com",
+                   "localhost.run": "https://winning.app.lhr.life",
+                   "tunnl.gg": "https://third.tunnl.gg"}
+        helpers = {name: Mock() for name in origins}
+        for child in helpers.values():
+            child.poll.return_value = None
+        all_probed = threading.Barrier(len(origins), timeout=5)
+
+        def launch(command, *, stdout, **_kwargs):
+            name = command[0]
+            stdout.write((origins[name] + "\n").encode())
+            stdout.flush()
+            return helpers[name]
+
+        def probe(origin):
+            if origin != origins["localhost.run"]:
+                all_probed.wait()
+                return False
+            all_probed.wait()
+            return True
+
+        def stop(child, **_kwargs):
+            child.poll.return_value = 0
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"TRIALFLEET_TUNNEL_URL": "", "TRIALFLEET_TUNNEL_TOKEN": ""}), \
+             patch("internet_tunnel.installed_helper", return_value="Cloudflare"), \
+             patch("internet_tunnel.ssh_command", side_effect=lambda provider, *_: [provider]), \
+             patch("internet_tunnel.spawn_child", side_effect=launch), \
+             patch("internet_tunnel.ready", side_effect=probe), \
+             patch("internet_tunnel.stop_child", side_effect=stop) as shutdown:
+            tunnel = InternetTunnel(8765, Path(directory))
+            try:
+                tunnel.thread.join(timeout=7)
+                self.assertFalse(tunnel.thread.is_alive())
+                self.assertEqual(tunnel.endpoint, origins["localhost.run"])
+                self.assertEqual(tunnel.provider, "localhost.run")
+                self.assertCountEqual([call.args[0] for call in shutdown.call_args_list],
+                                      [helpers["Cloudflare"], helpers["tunnl.gg"]])
+            finally:
+                tunnel.close()
+            self.assertIsNone(tunnel.endpoint)
+            self.assertEqual(shutdown.call_args.args[0], helpers["localhost.run"])
+
+    def test_tunnel_close_does_not_start_a_provider_still_preparing(self):
+        release = threading.Event()
+        preparing = threading.Event()
+
+        def prepare(*_):
+            preparing.set()
+            release.wait(timeout=5)
+            return "cloudflared"
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"TRIALFLEET_TUNNEL_URL": "", "TRIALFLEET_TUNNEL_TOKEN": ""}), \
+             patch("internet_tunnel.SSH_PROVIDERS", {}), \
+             patch("internet_tunnel.installed_helper", side_effect=prepare), \
+             patch("internet_tunnel.spawn_child") as spawn:
+            tunnel = InternetTunnel(8765, Path(directory))
+            try:
+                self.assertTrue(preparing.wait(timeout=5))
+            finally:
+                tunnel.close()
+                release.set()
+                tunnel.thread.join(timeout=5)
+            spawn.assert_not_called()
+            self.assertIsNone(tunnel.endpoint)
+            self.assertIsNone(tunnel.error)
 
     def test_internet_origin_probe_requires_the_trialfleet_worker_api(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:

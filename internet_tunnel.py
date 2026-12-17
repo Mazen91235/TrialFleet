@@ -4,15 +4,17 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from desktop_runtime import hidden_window, spawn_child, state_home, stop_child
+from desktop_runtime import FROZEN, hidden_window, restore_linux_library_path, spawn_child, state_home, stop_child
 from protocol import RejectRedirects, TunnelHTTPSHandler
 
 VERSION = "2026.12.0"
@@ -21,9 +23,17 @@ ASSETS = {
     "Linux": ("cloudflared-linux-amd64", "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"),
 }
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com(?![a-z0-9.-])")
+STARTUP_SECONDS = 90
+# Host keys verified against localhost.run/docs/security and tunnl.gg/docs.
+SSH_PROVIDERS = {
+    "localhost.run": ("nokey@localhost.run", "AAAAC3NzaC1lZDI1NTE5AAAAILVqOuSMnyeGDVO1lG6EaG5In/dXABCchhmHKkuRU2s9",
+                      r"https://[a-z0-9-]+\.(?:app\.)?lhr\.life(?![a-z0-9.-])", ()),
+    "tunnl.gg": ("random@proxy.tunnl.gg", "AAAAC3NzaC1lZDI1NTE5AAAAIN3HFkIcqgWI6Sa1E31KiUbcfcrX/5MZl4LnaQnUYL8K",
+                 r"https://[a-z0-9-]+\.tunnl\.gg(?![a-z0-9.-])", ("output=json",)),
+}
 
 
-def installed_helper(home):
+def installed_helper(home, cancelled=lambda: False):
     asset = ASSETS.get(platform.system())
     if not asset or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise ValueError("Internet mode currently supports Windows and Linux x64.")
@@ -43,6 +53,8 @@ def installed_helper(home):
             with urllib.request.urlopen(url, timeout=20) as response, incoming.open("wb") as file:
                 total = 0
                 for block in iter(lambda: response.read(1024 * 1024), b""):
+                    if cancelled():
+                        raise ValueError("The tunnel helper download was cancelled.")
                     total += len(block)
                     if total > 65 * 1024 * 1024:
                         raise ValueError("The tunnel helper download exceeded its expected size.")
@@ -62,9 +74,28 @@ def ready(endpoint):
             return False
     except urllib.error.HTTPError as response:
         with response:
-            return response.code == 401 and response.read(256) == b'{"error": "Invalid device credentials"}'
+            try:
+                return response.code == 401 and response.read(256) == b'{"error": "Invalid device credentials"}'
+            except OSError:
+                return False
     except OSError:
         return False
+
+
+def ssh_command(provider, folder, local):
+    destination, key, _, remote = SSH_PROVIDERS[provider]
+    host = destination.rsplit("@", 1)[-1]
+    ssh = shutil.which("ssh")
+    if not ssh:
+        raise ValueError("OpenSSH (ssh) is unavailable.")
+    known_hosts = folder / f"{provider}.known_hosts"
+    known_hosts.write_text(f"{host} ssh-ed25519 {key}\n", encoding="ascii")
+    return [ssh, "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=none",
+            "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"', "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", "IdentityAgent=none", "-o", "PubkeyAuthentication=no",
+            "-R", f"80:{local}", destination, *remote]
 
 
 class InternetTunnel:
@@ -73,6 +104,9 @@ class InternetTunnel:
         self.port = port
         self.process = None
         self.url = None
+        self.provider = None
+        self.temporary = True
+        self.processes = {}
         self.waiting_for_endpoint = False
         self.error = None
         self.stop = threading.Event()
@@ -83,6 +117,8 @@ class InternetTunnel:
     def start(self):
         try:
             env = dict(os.environ)
+            if FROZEN and platform.system() == "Linux":
+                restore_linux_library_path(env)
             endpoint = env.pop("TRIALFLEET_TUNNEL_URL", "").rstrip("/")
             token = env.pop("TRIALFLEET_TUNNEL_TOKEN", "")
             managed = self.home / "internet" / "managed.json"
@@ -99,46 +135,96 @@ class InternetTunnel:
                 if (not token or url.scheme != "https" or not url.hostname or url.username or url.password
                         or url.path or url.query or url.fragment):
                     raise ValueError("A managed tunnel needs its token and public HTTPS origin.")
-                command = ["run"]
                 env["TUNNEL_TOKEN"] = token
+                self.temporary = False
             else:
                 env.pop("TUNNEL_TOKEN", None)
-                command = ["--url", f"http://127.0.0.1:{self.port}"]
-            helper = installed_helper(self.home)
             folder = self.home / "internet"
             folder.mkdir(parents=True, exist_ok=True)
-            config = folder / "config.yml"
-            config.write_text("{}\n", encoding="utf-8")
-            log = folder / f"tunnel-{self.port}-{os.getpid()}.log"
-            with self.lock, log.open("wb") as output:
-                if self.stop.is_set():
-                    return
-                self.process = spawn_child(
-                    [str(helper), "tunnel", "--config", str(config), "--no-autoupdate", "--protocol", "http2",
-                     *command], cwd=folder, env=env, stdout=output, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL, creationflags=hidden_window(),
-                )
-            while not self.stop.is_set() and self.process.poll() is None:
-                if not endpoint:
-                    with log.open("rb") as output:
-                        match = QUICK_URL.search(output.read(65536).decode("utf-8", errors="replace"))
-                    endpoint = match.group() if match else ""
-                self.waiting_for_endpoint = bool(endpoint)
-                if endpoint and ready(endpoint):
-                    self.url = endpoint
-                    return
-                self.stop.wait(1)
-            if not self.stop.is_set():
-                self.error = f"Could not start the Internet tunnel. See {log}."
+            if endpoint:
+                self.run_provider("Cloudflare", folder, env, endpoint)
+            else:
+                attempts = [threading.Thread(target=self.run_provider, args=(name, folder, env), daemon=True)
+                            for name in ("Cloudflare", *SSH_PROVIDERS)]
+                for attempt in attempts:
+                    attempt.start()
+                for attempt in attempts:
+                    attempt.join()
+            if not self.url and not self.stop.is_set():
+                self.error = f"No Internet tunnel reached the Worker API. See the provider logs in {folder}."
         except (OSError, ValueError) as exc:
             self.error = str(exc)
 
+    def run_provider(self, provider, folder, env, endpoint=""):
+        log = folder / f"tunnel-{self.port}-{os.getpid()}-{provider}.log"
+        deadline = time.monotonic() + STARTUP_SECONDS if self.temporary else float("inf")
+        local = f"127.0.0.1:{self.port}"
+        process = None
+
+        def cancelled():
+            return self.stop.is_set() or bool(self.url) or time.monotonic() >= deadline
+
+        try:
+            if cancelled():
+                return
+            if provider == "Cloudflare":
+                helper = installed_helper(self.home, cancelled)
+                config = folder / "config.yml"
+                config.write_text("{}\n", encoding="utf-8")
+                command = [str(helper), "tunnel", "--config", str(config), "--no-autoupdate", "--protocol", "http2",
+                           *(["run"] if endpoint else ["--url", f"http://{local}"])]
+                pattern = QUICK_URL
+            else:
+                command = ssh_command(provider, folder, local)
+                pattern = re.compile(SSH_PROVIDERS[provider][2])
+            with self.lock:
+                if cancelled():
+                    return
+                with log.open("wb") as output:
+                    process = spawn_child(command, cwd=folder, env=env, stdout=output, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, creationflags=hidden_window())
+                self.processes[provider] = process
+            allocated = endpoint
+            while not cancelled() and process.poll() is None:
+                if not endpoint:
+                    with log.open("rb") as output:
+                        match = pattern.search(output.read(65536).decode("utf-8", errors="replace"))
+                    allocated = match.group() if match else ""
+                if allocated:
+                    self.waiting_for_endpoint = True
+                    if ready(allocated):
+                        with self.lock:
+                            if cancelled() or process.poll() is not None:
+                                return
+                            self.process = process
+                            self.provider = provider
+                            self.url = allocated
+                            losers = [child for name, child in self.processes.items() if name != provider]
+                            self.processes = {provider: process}
+                        for loser in losers:
+                            stop_child(loser, timeout=2)
+                        return
+                self.stop.wait(0.5)
+            if not self.stop.is_set() and not self.url and time.monotonic() >= deadline:
+                raise ValueError("Timed out waiting for a public address to reach the Worker API.")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            with log.open("ab") as output:
+                output.write(f"\nTrialFleet: {exc}\n".encode("utf-8"))
+        finally:
+            with self.lock:
+                losing_process = self.processes.pop(provider, None) if process is not self.process else None
+            if losing_process is not None:
+                stop_child(losing_process, timeout=2)
+
     @property
     def endpoint(self):
-        return self.url if self.process is not None and self.process.poll() is None else None
+        if not self.stop.is_set() and self.process is not None and self.process.poll() is None:
+            return self.url
 
     def close(self):
         self.stop.set()
         with self.lock:
-            if self.process is not None:
-                stop_child(self.process, timeout=2)
+            children = list(self.processes.values())
+            self.processes.clear()
+        for process in children:
+            stop_child(process, timeout=2)

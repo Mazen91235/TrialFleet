@@ -464,12 +464,12 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             set_status("Copied. Paste it into the Worker app.")
 
         def add():
-            if tunnel and not tunnel.endpoint:
+            endpoint = tunnel.endpoint if tunnel else address.get().strip()
+            if tunnel and not endpoint:
                 return
             if not name.get().strip():
                 messagebox.showinfo("Add a worker", "Enter a name for the worker computer.", parent=dialog)
                 return
-            endpoint = address.get().strip()
             try:
                 ca = self_signed_pem(args.cert)
                 read_code(make_code(endpoint, "preview.preview", ca))
@@ -515,13 +515,14 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 elif tunnel.url and not available:
                     message = "The Internet tunnel disconnected. Reopen the campaign to restart it."
                 elif available:
-                    message = ("Temporary address. It changes when the Coordinator restarts."
-                               if available.endswith(".trycloudflare.com") else
+                    message = (f"{tunnel.provider} connected. This temporary address may change after a disconnect."
+                               if tunnel.temporary else
                                "Stable tunnel address is ready for workers on other networks.")
                 elif tunnel.waiting_for_endpoint:
-                    message = "Tunnel created. Waiting for its public address to respond…"
+                    message = "Checking public addresses against the Worker API…"
                 else:
-                    message = "Starting the Internet tunnel…"
+                    message = ("Trying free tunnel providers in parallel…" if tunnel.temporary else
+                               "Starting the configured Internet tunnel…")
                 tunnel_note.configure(text=message)
                 if button.winfo_manager() and not secret:
                     dialog.after(700, refresh_endpoint)
