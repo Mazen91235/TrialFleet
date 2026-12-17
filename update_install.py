@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from desktop_runtime import FROZEN, state_home, worker_command
-from worker import stamp
+from worker import stamp, windows_process_stamp
 
 MAX_ARCHIVE = 1_073_741_824
 MAX_EXTRACTED = 2_147_483_648
@@ -247,14 +247,52 @@ def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
                                        encoding="utf-8")
 
 
+def wait_for_old_app(pid, identity, timeout=40):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel.OpenProcess(0x00101000, False, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: the old PID is no longer present.
+                return
+            raise ctypes.WinError(error)
+        try:
+            current = windows_process_stamp(kernel, handle)
+            if current is None:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if current != identity:  # Windows reused the PID for a different process.
+                return
+            # A retained handle can keep the creation time readable after the process exits.
+            # Wait on the verified process object itself to distinguish exit from handle release.
+            result = kernel.WaitForSingleObject(handle, int(timeout * 1000))
+            if result == 0:  # WAIT_OBJECT_0
+                return
+            if result == 258:  # WAIT_TIMEOUT
+                raise RuntimeError("The old app is still running")
+            raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+
+    until = time.monotonic() + timeout
+    while stamp(pid) == identity:
+        if time.monotonic() >= until:
+            raise RuntimeError("The old app is still running")
+        time.sleep(.15)
+
+
 def run_update(stage, app, pid, identity):
     stage = Path(stage).resolve()
     if not stage.name.startswith(f".{native_name(app)}-update-"):
         raise ValueError("Invalid staging directory")
-    until = time.monotonic() + 40
-    while stamp(int(pid)) == identity:
-        if time.monotonic() >= until:
-            raise RuntimeError("The old app is still running")
-        time.sleep(.15)
+    wait_for_old_app(int(pid), identity)
     swap_installation(stage, app)
     print(f"Update installed. Previous files are in {stage / 'previous'}.")

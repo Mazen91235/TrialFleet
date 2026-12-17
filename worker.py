@@ -39,6 +39,17 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def windows_process_stamp(kernel, handle):
+    """Return the creation time of an already-open Windows process object."""
+    from ctypes import wintypes
+
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *([ctypes.POINTER(ctypes.c_uint64)] * 4))
+    times = [ctypes.c_uint64() for _ in range(4)]
+    if kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
+        return str(times[0].value)
+    return None
+
+
 def stamp(pid):
     if os.name != "nt":
         try:
@@ -51,15 +62,12 @@ def stamp(pid):
     kernel = ctypes.windll.kernel32
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *([ctypes.POINTER(ctypes.c_uint64)] * 4))
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     handle = kernel.OpenProcess(0x1000, False, pid)
     if not handle:
         return None
-    times = [ctypes.c_uint64() for _ in range(4)]
     try:
-        if kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
-            return str(times[0].value)
+        return windows_process_stamp(kernel, handle)
     finally:
         kernel.CloseHandle(handle)
     return None

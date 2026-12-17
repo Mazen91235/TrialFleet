@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,7 +19,8 @@ from release_keys import generate_key_pair, sign_release
 from runtime_config import validate_timing
 from search import load_campaign
 from store import Store
-from update_install import rename_installation, stage_package, swap_installation
+from update_install import rename_installation, run_update, stage_package, swap_installation, wait_for_old_app
+from worker import stamp
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -99,6 +102,35 @@ class ReleaseTests(unittest.TestCase):
 
         with patch("update_install.rename_installation", side_effect=rename):
             swap_installation(stage, "worker", launch=started)
+        self.assertTrue((stage / "result.json").is_file())
+        self.assertTrue((stage / "previous" / "old.txt").is_file())
+        self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+
+    @unittest.skipUnless(os.name == "nt", "Windows retains a process object while a handle is open")
+    def test_update_installs_when_old_windows_app_exits_with_an_open_handle(self):
+        release = release_candidate(self.publish("0.3.0"), "worker", "0.2.0", "windows-x64", self.public)
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                              stdin=subprocess.PIPE) as old:
+            identity = stamp(old.pid)
+            self.assertIsNotNone(identity)
+            wait_for_old_app(old.pid, identity + "-different", timeout=.02)
+            with self.assertRaisesRegex(RuntimeError, "The old app is still running"):
+                wait_for_old_app(old.pid, identity, timeout=.02)
+            self.assertIsNone(old.poll())
+            old.stdin.close()
+            self.assertEqual(old.wait(timeout=5), 0)
+            # Popen still holds its process handle even after wait() has confirmed exit.
+            self.assertEqual(stamp(old.pid), identity)
+
+            def launched(executable, ready):
+                self.assertEqual(executable.read_bytes(), b"new application")
+                ready.touch()
+
+            with patch("update_install.swap_installation",
+                       side_effect=partial(swap_installation, launch=launched)):
+                run_update(stage, "worker", old.pid, identity)
+
         self.assertTrue((stage / "result.json").is_file())
         self.assertTrue((stage / "previous" / "old.txt").is_file())
         self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
