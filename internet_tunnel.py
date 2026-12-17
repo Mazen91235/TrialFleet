@@ -23,14 +23,10 @@ ASSETS = {
     "Linux": ("cloudflared-linux-amd64", "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"),
 }
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com(?![a-z0-9.-])")
+LOCALHOST_URL = re.compile(r"https://[a-z0-9-]+\.(?:app\.)?lhr\.life(?![a-z0-9.-])")
 STARTUP_SECONDS = 90
-# Host keys verified against localhost.run/docs/security and tunnl.gg/docs.
-SSH_PROVIDERS = {
-    "localhost.run": ("nokey@localhost.run", "AAAAC3NzaC1lZDI1NTE5AAAAILVqOuSMnyeGDVO1lG6EaG5In/dXABCchhmHKkuRU2s9",
-                      r"https://[a-z0-9-]+\.(?:app\.)?lhr\.life(?![a-z0-9.-])", ()),
-    "tunnl.gg": ("random@proxy.tunnl.gg", "AAAAC3NzaC1lZDI1NTE5AAAAIN3HFkIcqgWI6Sa1E31KiUbcfcrX/5MZl4LnaQnUYL8K",
-                 r"https://[a-z0-9-]+\.tunnl\.gg(?![a-z0-9.-])", ("output=json",)),
-}
+# Verified against the fingerprint published at localhost.run/docs/security.
+LOCALHOST_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAILVqOuSMnyeGDVO1lG6EaG5In/dXABCchhmHKkuRU2s9"
 
 
 def installed_helper(home, cancelled=lambda: False):
@@ -82,20 +78,18 @@ def ready(endpoint):
         return False
 
 
-def ssh_command(provider, folder, local):
-    destination, key, _, remote = SSH_PROVIDERS[provider]
-    host = destination.rsplit("@", 1)[-1]
+def localhost_command(folder, local):
     ssh = shutil.which("ssh")
     if not ssh:
         raise ValueError("OpenSSH (ssh) is unavailable.")
-    known_hosts = folder / f"{provider}.known_hosts"
-    known_hosts.write_text(f"{host} ssh-ed25519 {key}\n", encoding="ascii")
+    known_hosts = folder / "localhost.run.known_hosts"
+    known_hosts.write_text(f"localhost.run ssh-ed25519 {LOCALHOST_HOST_KEY}\n", encoding="ascii")
     return [ssh, "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
             "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=none",
             "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"', "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", "IdentityAgent=none", "-o", "PubkeyAuthentication=no",
-            "-R", f"80:{local}", destination, *remote]
+            "-R", f"80:{local}", "nokey@localhost.run"]
 
 
 class InternetTunnel:
@@ -145,7 +139,7 @@ class InternetTunnel:
                 self.run_provider("Cloudflare", folder, env, endpoint)
             else:
                 attempts = [threading.Thread(target=self.run_provider, args=(name, folder, env), daemon=True)
-                            for name in ("Cloudflare", *SSH_PROVIDERS)]
+                            for name in ("Cloudflare", "localhost.run")]
                 for attempt in attempts:
                     attempt.start()
                 for attempt in attempts:
@@ -175,8 +169,8 @@ class InternetTunnel:
                            *(["run"] if endpoint else ["--url", f"http://{local}"])]
                 pattern = QUICK_URL
             else:
-                command = ssh_command(provider, folder, local)
-                pattern = re.compile(SSH_PROVIDERS[provider][2])
+                command = localhost_command(folder, local)
+                pattern = LOCALHOST_URL
             with self.lock:
                 if cancelled():
                     return
