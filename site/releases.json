@@ -1,33 +1,33 @@
 {
-  "version": "0.3.13",
+  "version": "0.3.14",
   "downloads": [
     {
       "app": "coordinator",
       "platform": "linux-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.13/trialfleet-coordinator-0.3.13-linux-x64.tar.gz",
-      "size": 53421355,
-      "sha256": "4263e4fe9e8e63de2b9b03e6a226bab2377204ee9f5f18f24525363db373610d"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.14/trialfleet-coordinator-0.3.14-linux-x64.tar.gz",
+      "size": 53418111,
+      "sha256": "c1325a5bd845f34a8ff34c022a6b517e68d5d18c1b8314a79bfe5ca5c02da1dd"
     },
     {
       "app": "worker",
       "platform": "linux-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.13/trialfleet-worker-0.3.13-linux-x64.tar.gz",
-      "size": 52038389,
-      "sha256": "229995cd6db966135c3acb6b6098dcb913f6ec47020925d6543a04629e41af15"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.14/trialfleet-worker-0.3.14-linux-x64.tar.gz",
+      "size": 52036121,
+      "sha256": "9bf8243cd38e4939f0d6385fc18b7c69babd997372462f21fd6fed7589b347e1"
     },
     {
       "app": "coordinator",
       "platform": "windows-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.13/trialfleet-coordinator-0.3.13-windows-x64.zip",
-      "size": 26685707,
-      "sha256": "a55004bf88cbbde359df1d326e6c05d1c666b00e31fa044d43f8d67c9cb2d78d"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.14/trialfleet-coordinator-0.3.14-windows-x64.zip",
+      "size": 26684660,
+      "sha256": "a33901387b335b0b2581f2d66b98fd7b9e7f8e80cc8103022be049fdbfa2ba93"
     },
     {
       "app": "worker",
       "platform": "windows-x64",
-      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.13/trialfleet-worker-0.3.13-windows-x64.zip",
-      "size": 25678939,
-      "sha256": "460dcf72621d469a23983c859f2439c95ddffd0669ff752386753747dc0dd0c5"
+      "url": "https://github.com/Mazen91235/TrialFleet/releases/download/v0.3.14/trialfleet-worker-0.3.14-windows-x64.zip",
+      "size": 25677161,
+      "sha256": "88a792013c9a311328c7c16b7c27e611f15cc1dea9c843447626c86394c1e70b"
     }
   ]
 }
