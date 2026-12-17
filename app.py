@@ -23,7 +23,7 @@ from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
 from join import make_code, read_code, self_signed_pem, worker_endpoint
 from search import baseline_score, fingerprint, frontier, load_campaign, score, vector
-from store import Store
+from store import Store, WAITING_FOR_WORKER
 from worker import locked
 
 ROOT = Path(__file__).resolve().parent
@@ -190,7 +190,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     tools.pack(fill="x", pady=(0, 8))
     device_tools = ttk.Frame(devices)
     device_tools.pack(fill="x", pady=(0, 8))
-    history_view = table(history, [("Trial", 66), ("Phase", 80), ("Device", 145), ("Status", 104),
+    history_view = table(history, [("Trial", 66), ("Phase", 80), ("Device", 145), ("Status", 126),
                                    ("Started", 145), ("Objectives", 300), ("Attempt", 120)])
     has_qualification = "qualification" in store.campaign
     device_columns = [("Device", 170), ("State", 130)]
@@ -556,9 +556,35 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 writer.writerow({k: json.dumps(v) if isinstance(v, dict) else v for k, v in row.items()})
         set_status(f"Exported {len(rows)} attempts.")
 
+    def requeue_held():
+        lease = selected(history_view)
+        attempt = model["attempts"].get(lease)
+        if not attempt or attempt["status"] != WAITING_FOR_WORKER:
+            return
+        if not messagebox.askyesno(
+                "Requeue trial", f"Requeue trial {attempt['trial']}? Its original worker may still be running "
+                "or holding an unreported result. A different worker could run the same trial.",
+                icon="warning", default="no", parent=window):
+            return
+        try:
+            outcome = store.requeue_held(lease)
+        except ValueError as exc:
+            set_status(str(exc))
+        else:
+            set_status("Trial returned to the pool." if outcome == "queued" else "Trial reached its attempt limit.")
+        refresh(reschedule=False)
+
+    def update_requeue(_event=None):
+        held = model["attempts"].get(selected(history_view), {}).get("status") == WAITING_FOR_WORKER
+        retry_button.configure(state="normal" if held else "disabled")
+
     ttk.Button(tools, text="View attempt and logs", command=show_attempt).pack(side="left")
     ttk.Button(tools, text="Export history CSV", command=export_csv).pack(side="left", padx=6)
     ttk.Button(tools, text="Export selected", command=lambda: export_result(selected(history_view))).pack(side="left")
+    retry_button = ttk.Button(tools, text="Requeue held trial", command=requeue_held, state="disabled")
+    if store.hold_expired:
+        retry_button.pack(side="left", padx=6)
+        history_view.bind("<<TreeviewSelect>>", update_requeue)
     active_tools = ttk.Frame(device_tools)
     active_tools.pack(side="left")
     ttk.Button(active_tools, text="Add device", command=device_dialog).pack(side="left")
@@ -613,7 +639,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         now = time.time()
         counts = Counter(row["status"] for row in trials if row["phase"] != "qualify")
         queued = counts["queued"]
-        running = counts["running"]
+        waiting = {row["trial"] for row in attempts if row["status"] == WAITING_FOR_WORKER}
+        running = counts["running"] - len(waiting)
         budget = store.campaign["budget"]
         deadline = store.campaign.get("deadline_epoch")
         note = ""
@@ -623,6 +650,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             qualified = sum(row["enabled"] and row["qualification"]["status"] == "passed"
                             for row in machines)
             note += f" • {qualified} verified workers"
+        if waiting:
+            note += f" • {len(waiting)} awaiting worker recovery"
         progress.set(f"{counts.total()}/{budget} trials allocated • {running} running • {queued} queued"
                      f" • {counts['passed']} passed • {counts['failed']} failed{note}")
 
@@ -661,7 +690,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for row in trials:
             reason = json.loads(row.get("result") or "{}").get("reason", "")
             if row["phase"] != "qualify" and (row["status"] in ("queued", "running") or reason.startswith("Pruned")):
-                planned[str(row["id"])] = (row["id"], row["phase"], row["status"],
+                trial_status = WAITING_FOR_WORKER if row["id"] in waiting else row["status"]
+                planned[str(row["id"])] = (row["id"], row["phase"], trial_status,
                                            json.dumps(row["params"], sort_keys=True), reason)
         known = {json.dumps(row["params"], sort_keys=True) for row in trials if row["phase"] != "qualify"}
         for index, seed in enumerate(store.campaign.get("seeds", []), 1):
@@ -682,6 +712,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
 
         rows = {row["id"]: attempt_values(row) for row in attempts}
         sync(history_view, rows)
+        update_requeue()
         verified = [row for row in attempts if row["status"] == "passed" and
                     model["trials"][row["trial"]]["phase"] == "verify"]
         vectors = [vector(store.campaign, model["trials"][row["trial"]]["metrics"]) for row in verified]
@@ -792,14 +823,13 @@ def desktop(store, args, coordinator, errors, tunnel=None):
 
     def close_dashboard():
         """Closing never leaves work running: confirm, stop the local worker, then exit."""
-        running = sum(row["status"] == "running" for row in model["attempts"].values())
+        running = sum(row["status"] in {"running", WAITING_FOR_WORKER} for row in model["attempts"].values())
         local = bool(local_process[0] and local_process[0].poll() is None)
         if running or local:
             lines = []
             if running:
-                lines.append(f"{running} trial{'s are' if running != 1 else ' is'} running. Closing the coordinator "
-                             "interrupts them: workers stop a trial once they lose contact, and the trial is handed "
-                             "out again when you reopen this campaign.")
+                lines.append(f"{running} attempt{'s are' if running != 1 else ' is'} still open. Remote workers "
+                             "keep running and save their results locally while the Coordinator is offline.")
             if local:
                 lines.append("The local mock worker on this computer will stop now.")
             if not messagebox.askyesno("Close TrialFleet Coordinator", "\n\n".join(lines) + "\n\nClose anyway?",
@@ -893,7 +923,8 @@ def main(argv=None):
             stack.enter_context(locked(registry.parent, registry.name + ".lock"))
         except (BlockingIOError, PermissionError) as exc:
             parser.error(f"The worker registry is already open or inaccessible: {exc}")
-        store = Store(args.db, campaign, workers_path=registry, policy=policy, timing=timing)
+        store = Store(args.db, campaign, workers_path=registry, policy=policy, timing=timing,
+                      hold_expired=args.internet)
         run_coordinator(store, args)
 
 

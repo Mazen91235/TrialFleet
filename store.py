@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 RUNTIME_KEYS = frozenset({"score_label", "score_metric", "baseline_metrics", "log_limit_mb", "ordered_sweep"})
 LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned", "superseded"}
+WAITING_FOR_WORKER = "awaiting worker"
 
 
 def campaign_key(campaign):
@@ -60,7 +61,7 @@ def campaign_key(campaign):
 
 class Store:
     def __init__(self, path, campaign, clock=time.time, lease_seconds=DEFAULT_TIMING["lease_seconds"],
-                 workers_path=None, policy=None, timing=None):
+                 workers_path=None, policy=None, timing=None, hold_expired=False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_path = Path(workers_path).resolve() if workers_path is not None else None
@@ -96,6 +97,12 @@ class Store:
             db.execute("INSERT OR IGNORE INTO settings VALUES ('campaign', ?)", (key,))
             db.execute("INSERT OR IGNORE INTO settings VALUES ('paused', '1')")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('journal', '0')")
+            if hold_expired:
+                enabled = db.execute("INSERT OR IGNORE INTO settings VALUES ('hold_expired', '1')").rowcount
+                if enabled:
+                    self.hold_existing_expired(db)
+            self.hold_expired = db.execute(
+                "SELECT 1 FROM settings WHERE name='hold_expired' AND value='1'").fetchone() is not None
             db.execute("INSERT OR REPLACE INTO settings VALUES ('attempt_limit', ?)",
                        (str(campaign.get("attempts", 4)),))
             for schema in {"main", self.registry}:
@@ -293,8 +300,40 @@ class Store:
         self.message(db, lease, status, schema)
 
     def expire(self, db):
+        if self.hold_expired:
+            return
         for schema, row in self.active_attempts(db, expires=self.clock()):
             self.close_attempt(db, schema, row, "expired", {"reason": "lease expired"}, retry=True)
+
+    def hold_existing_expired(self, db):
+        # A queued retry from an older Coordinator can still have a running Worker or saved result.
+        for attempt in db.execute(f"""SELECT a.id,a.trial FROM main.attempts a
+                                    JOIN main.trials t ON t.id=a.trial
+                                    JOIN {self.registry}.devices d ON d.id=a.device AND d.enabled=1
+                                    WHERE t.phase<>'qualify' AND t.status='queued' AND a.status='expired'
+                                    AND json_extract(a.result,'$.reason')='lease expired'
+                                    AND a.rowid=(SELECT MAX(other.rowid) FROM main.attempts other
+                                                 WHERE other.trial=a.trial)""").fetchall():
+            db.execute("UPDATE main.attempts SET status='running', ended=NULL, result=NULL WHERE id=?",
+                       (attempt["id"],))
+            db.execute("UPDATE main.trials SET status='running', result=NULL WHERE id=?", (attempt["trial"],))
+            self.message(db, attempt["id"], "Reserved expired attempt for Worker recovery", "main")
+
+    def requeue_held(self, lease):
+        with self.transaction() as db:
+            row = db.execute("""SELECT a.* FROM main.attempts a JOIN main.trials t ON t.id=a.trial
+                                WHERE a.id=? AND t.phase<>'qualify'""", (lease,)).fetchone()
+            if not row or self.display_status(row, "verify", self.clock()) != WAITING_FOR_WORKER:
+                raise ValueError("This attempt is no longer awaiting its worker.")
+            self.close_attempt(db, "main", row, "expired",
+                               {"reason": "Operator requeued the attempt while awaiting its worker"}, retry=True)
+            return db.execute("SELECT status FROM main.trials WHERE id=?", (row["trial"],)).fetchone()[0]
+
+    def display_status(self, attempt, phase, now):
+        if (self.hold_expired and phase != "qualify" and attempt["status"] == "running"
+                and attempt["expires"] <= now):
+            return WAITING_FOR_WORKER
+        return attempt["status"]
 
     @property
     def ordered_sweep(self):
@@ -645,6 +684,9 @@ class Store:
                 return {"offset": expected, "closed": closed or offset + len(data) > cap}
             db.execute(f"INSERT INTO {schema}.chunks VALUES (?,?,?,?)", (lease, kind, offset, data))
             db.execute(f"UPDATE {schema}.attempts SET {column}=? WHERE id=?", (offset + len(data), lease))
+            if self.hold_expired and row["status"] == "running":
+                db.execute(f"UPDATE {schema}.attempts SET expires=? WHERE id=?",
+                           (self.clock() + self.lease_seconds, lease))
             return {"offset": offset + len(data), "closed": False}
 
     def late_outcome(self, db, schema, row, result):
@@ -784,10 +826,14 @@ class Store:
                                                if row else {"status": "untested"})
             attempts = []
             trials = []
+            now = self.clock()
             for schema in dict.fromkeys(("main", registry)):
                 trials.extend(self.read_trials(db, schema=schema))
-                attempts.extend(dict(row, trial=self.trial_id(schema, row["trial"]))
-                                for row in db.execute(f"SELECT * FROM {schema}.attempts"))
+                attempts.extend(dict(row, trial=self.trial_id(schema, row["trial"]),
+                                     status=self.display_status(row, row["trial_phase"], now))
+                                for row in db.execute(f"""SELECT a.*,t.phase AS trial_phase
+                                                          FROM {schema}.attempts a
+                                                          JOIN {schema}.trials t ON t.id=a.trial"""))
             attempts.sort(key=lambda row: row["started"], reverse=True)
             best = db.execute("SELECT * FROM main.best_events ORDER BY id DESC LIMIT 1").fetchone()
             return trials, devices, attempts, dict(best) if best else None
@@ -823,5 +869,6 @@ class Store:
             if not row:
                 raise ValueError("Unknown attempt")
             return dict(row, trial=self.trial_id(schema, row["trial"]),
+                        status=self.display_status(row, row["phase"], self.clock()),
                         params=json.loads(row["params"]), metrics=json.loads(row["metrics"] or "{}"),
                         result=json.loads(row["result"] or "{}"))

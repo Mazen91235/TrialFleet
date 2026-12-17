@@ -144,7 +144,7 @@ def open_attempt(parent, lease, fetch, read_log, text_widget, set_status, refres
         phase = "Worker test" if data["phase"] == "qualify" else data["phase"].title()
         title.set(f"Trial {data['trial']}  ·  {phase}  ·  {status_text(data['status'])}")
         started, ended = data.get("started"), data.get("ended")
-        elapsed = "elapsed" if data["status"] == "running" else "took"
+        elapsed = "elapsed" if data["status"] in {"running", "awaiting worker"} else "took"
         subtitle.set(f"On {data['device']}  ·  started {when(started)}  ·  "
                      f"{elapsed} {duration(started, ended)}  ·  attempt {lease[:12]}")
         # Live output and elapsed time do not require rebuilding the overview.

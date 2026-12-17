@@ -17,7 +17,7 @@ from join import make_code, read_code, save_code
 from protocol import Client, server
 from records import export, journal
 from search import frontier, load_campaign, propose
-from store import Store
+from store import Store, WAITING_FOR_WORKER
 from worker import Worker, write
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +114,48 @@ class CoordinatorTests(unittest.TestCase):
         winner = original if replies[0]["accepted"] else replacement
         self.assertEqual(self.store.snapshot()[3]["attempt"], winner["lease"])
         self.assertEqual(len(self.store.event_rows()), 1)
+
+    def test_internet_recovery_reserves_work_and_accepts_saved_result_after_restart(self):
+        path = self.root / "recovery.sqlite"
+        self.store = Store(path, self.campaign, lambda: self.now, lease_seconds=20, hold_expired=True)
+        self.first, _ = self.store.enroll("offline worker")
+        self.second, _ = self.store.enroll("available worker")
+        self.store.setting("paused", False)
+        original = self.offer()
+        lease = original["lease"]
+        self.now += 600
+        self.store = Store(path, self.campaign, lambda: self.now, lease_seconds=20)
+        other = self.offer(self.second)
+        self.assertNotEqual(other["id"], original["id"])
+        self.assertEqual(self.store.outcome(lease)["status"], WAITING_FOR_WORKER)
+        self.assertEqual(next(row for row in self.store.snapshot()[2] if row["id"] == lease)["status"],
+                         WAITING_FOR_WORKER)
+        poll = self.store.poll(self.first, HEALTH, [lease], saved_tests=[])
+        self.assertEqual(poll["cancel"], [])
+        with self.assertRaisesRegex(ValueError, "no longer awaiting"):
+            self.store.requeue_held(lease)
+        self.now += 21
+        result = self.result(original)
+        self.assertEqual(self.store.finish(self.first, lease, result), {"accepted": True, "status": "passed"})
+        self.assertEqual(self.store.finish(self.first, lease, result), {"accepted": True, "status": "passed"})
+        self.assertEqual([row["id"] for row in self.store.snapshot()[2] if row["trial"] == original["id"]], [lease])
+        self.assertEqual(len(self.store.event_rows()), 1)
+
+    def test_internet_recovery_restores_previously_expired_trial_and_allows_explicit_retry(self):
+        original = self.offer()
+        lease = original["lease"]
+        self.now += 21
+        self.assertEqual(self.store.snapshot()[2][0]["status"], "expired")
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20, hold_expired=True)
+        self.assertEqual(self.store.outcome(lease)["status"], WAITING_FOR_WORKER)
+        self.assertEqual(self.store.requeue_held(lease), "queued")
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20, hold_expired=True)
+        replacement = self.offer(self.second)
+        self.assertEqual(replacement["id"], original["id"])
+        self.assertNotEqual(replacement["lease"], lease)
+        self.assertEqual(self.store.finish(self.first, lease, self.result(original)),
+                         {"accepted": True, "status": "passed"})
+        self.assertEqual(self.store.poll(self.second, HEALTH, [replacement["lease"]])["cancel"], [replacement["lease"]])
 
     def test_renewal_remove_paused_restart_and_checkpoint(self):
         offer = self.offer()
@@ -502,6 +544,12 @@ class CoordinatorTests(unittest.TestCase):
 
 class IntegrationTests(unittest.TestCase):
     def test_worker_finishes_during_outage_and_wins_after_reassignment(self):
+        self.check_worker_finishes_during_outage(hold_expired=False)
+
+    def test_internet_worker_finishes_during_outage_without_duplicate_assignment(self):
+        self.check_worker_finishes_during_outage(hold_expired=True)
+
+    def check_worker_finishes_during_outage(self, hold_expired):
         class OutageAfterOffer(Client):
             def __init__(self, *args):
                 super().__init__(*args)
@@ -523,7 +571,8 @@ class IntegrationTests(unittest.TestCase):
             campaign = load_campaign(ROOT / "campaigns/mock.json")
             campaign.update(budget=1, screen=False, settings={"delay": 0.8})
             now = 1000
-            store = Store(root / "campaign.sqlite", campaign, clock=lambda: now, lease_seconds=.2)
+            store = Store(root / "campaign.sqlite", campaign, clock=lambda: now, lease_seconds=.2,
+                          hold_expired=hold_expired)
             first, token = store.enroll("first")
             second, _ = store.enroll("second")
             store.setting("paused", False)
@@ -539,20 +588,30 @@ class IntegrationTests(unittest.TestCase):
                     self.assertTrue(client.offered.wait(timeout=8))
                     now += 1
                     replacement = store.poll(second, HEALTH, [])["offer"]
-                    self.assertIsNotNone(replacement)
+                    if hold_expired:
+                        self.assertIsNone(replacement)
+                        self.assertEqual(store.outcome(client.lease)["status"], WAITING_FOR_WORKER)
+                    else:
+                        self.assertIsNotNone(replacement)
                     result = worker.root / client.lease / "result.json"
                     deadline = time.monotonic() + 8
                     while not result.exists() and time.monotonic() < deadline:
                         time.sleep(.05)
                     self.assertEqual(json.loads(result.read_text())["status"], "passed")
-                    client.reconnected.set()
                     ack = result.with_name("ack.json")
+                    self.assertFalse(ack.exists())
+                    if hold_expired:
+                        self.assertIsNone(store.poll(second, HEALTH, [])["offer"])
+                    client.reconnected.set()
                     deadline = time.monotonic() + 8
                     while not ack.exists() and time.monotonic() < deadline:
                         time.sleep(.05)
                     self.assertTrue(json.loads(ack.read_text())["accepted"])
-                    self.assertEqual(store.poll(second, HEALTH, [replacement["lease"]])["cancel"],
-                                     [replacement["lease"]])
+                    if replacement:
+                        self.assertEqual(store.poll(second, HEALTH, [replacement["lease"]])["cancel"],
+                                         [replacement["lease"]])
+                    else:
+                        self.assertEqual(len(store.snapshot()[2]), 1)
                     self.assertEqual(store.snapshot()[3]["attempt"], client.lease)
                 finally:
                     worker.stop.set()
