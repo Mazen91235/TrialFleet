@@ -14,6 +14,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
 
+from desktop_attempt import open_attempt
 from desktop_fields import add_field, launch_window, scrollable
 from desktop_geometry import size_window
 from desktop_tour import Step, Tour, offer, tour_button, walk_tour
@@ -188,6 +189,56 @@ def describe_health(health):
             f"GPU  {', '.join(gpu) or 'Unavailable'}")
 
 
+def local_outcome(result, ack, active):
+    if not result:
+        return "Running" if active else "Interrupted"
+    if not ack:
+        return "Reporting"
+    if ack.get("accepted"):
+        return ack.get("status", result.get("status", "Recorded"))
+    return "Late evidence" if ack.get("evidence_received") else "Lease closed"
+
+
+def local_attempt(folder, active):
+    request_path, result_path, receipt_path = (folder / name for name in
+                                               ("request.json", "result.json", "ack.json"))
+    request = safe_read(request_path)
+    if not request:
+        raise ValueError("Unknown local attempt")
+    result, receipt = safe_read(result_path), safe_read(receipt_path)
+
+    def file_info(path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return 0, None
+        return stat.st_size, stat.st_mtime
+
+    started = request.get("assigned_at") or file_info(request_path)[1]
+    ended = file_info(result_path)[1] if result else None
+    log_size = file_info(folder / "output.log")[0]
+    artifact_size, artifact_time = file_info(folder / "artifact.tar.gz")
+    outcome = local_outcome(result, receipt, active)
+    events = [{"at": started, "message": "Attempt assigned"}] if started else []
+    if ended:
+        events.append({"at": ended, "message": "Local result saved"})
+    if receipt and (received := file_info(receipt_path)[1]):
+        message = (f"Coordinator accepted result ({outcome})" if receipt.get("accepted")
+                   else "Coordinator retained late evidence" if receipt.get("evidence_received")
+                   else "Coordinator closed the lease")
+        events.append({"at": received, "message": message})
+    data = {
+        "trial": request.get("id", "—"), "phase": "qualify" if request.get("qualification") else request.get("phase", "—"),
+        "status": outcome.lower(), "device": "this Worker", "started": started, "ended": ended,
+        "threads": request.get("threads"), "slots": request.get("slots"), "params": request.get("params") or {},
+        "metrics": result.get("metrics") or {}, "objectives": request.get("objectives") or (),
+        "log_bytes": log_size, "artifact": f"{artifact_size / 1024:.1f} KiB" if artifact_time else "None",
+        "artifact_sha": result.get("artifact_sha"),
+        "problem": result.get("error") or result.get("message") or result.get("reason"),
+    }
+    return data, events
+
+
 def attempt_rows(root, active):
     rows = []
     for path in root.glob("*/request.json"):
@@ -197,12 +248,7 @@ def attempt_rows(root, active):
         lease = path.parent.name
         result = safe_read(path.parent / "result.json")
         ack = safe_read(path.parent / "ack.json")
-        if result:
-            outcome = ack.get("status", result.get("status", "Recorded")) if ack else "Reporting"
-            if ack and not ack.get("accepted"):
-                outcome = "Late evidence" if ack.get("evidence_received") else "Lease closed"
-        else:
-            outcome = "Running" if lease in active else "Interrupted"
+        outcome = local_outcome(result, ack, lease in active)
         rows.append((path, outcome, request, result))
     return sorted(rows, key=lambda row: (row[2]["lease"] not in active, -row[2].get("assigned_at", 0)))
 
@@ -470,58 +516,51 @@ def main():
     stop_button.pack(side="left", padx=8)
     ttk.Label(buttons, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
 
-    def show_log(lease=None):
+    def show_attempt(lease):
+        if not running or not lease:
+            return
+        _, root, _, session = running
+        folder = root / lease
+
+        def fetch():
+            active = safe_read(root / (session + ".json")).get("active", [])
+            return local_attempt(folder, lease in active)
+
+        return open_attempt(window, lease, fetch, lambda: tail(folder / "output.log", size=512 * 1024),
+                            make_text, status.set, refresh_ms=1500)
+
+    def show_log():
         if not running:
             return
-        _, root, service_log, _ = running
-        folder = root / lease if lease else None
-        path = folder / "output.log" if folder else service_log
+        _, _, path, _ = running
         dialog = tk.Toplevel(window)
-        dialog.title("Trial details" if folder else "Worker connection log")
+        dialog.title("Worker connection log")
         size_window(dialog, (900, 650), (540, 400))
         panes = ttk.Notebook(dialog)
         panes.pack(fill="both", expand=True, padx=14, pady=14)
-        overview, panel = ttk.Frame(panes, padding=10), ttk.Frame(panes, padding=10)
-        if folder:
-            panes.add(overview, text="Overview")
+        panel = ttk.Frame(panes, padding=10)
         panes.add(panel, text="Log")
-
-        def text_area(parent):
-            widget = make_text(parent, wrap="word", padx=10, pady=10)
-            scrollbar = ttk.Scrollbar(parent, command=widget.yview)
-            widget.configure(yscrollcommand=scrollbar.set, state="disabled")
-            scrollbar.pack(side="right", fill="y")
-            widget.pack(side="left", fill="both", expand=True)
-            return widget
-
-        details = text_area(overview) if folder else None
-        log = text_area(panel)
-
-        def update(widget, text):
-            if widget.get("1.0", "end-1c") == text:
-                return
-            position, end = widget.yview()
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("1.0", text)
-            widget.configure(state="disabled")
-            widget.yview_moveto(1 if end >= .98 and widget == log else position)
+        log = make_text(panel, wrap="word", padx=10, pady=10, state="disabled")
+        scrollbar = ttk.Scrollbar(panel, command=log.yview)
+        log.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        log.pack(side="left", fill="both", expand=True)
 
         def refresh_detail():
-            if details is not None:
-                request = safe_read(folder / "request.json")
-                result = safe_read(folder / "result.json")
-                summary = {"trial": request.get("id"), "phase": "Worker test" if request.get("qualification")
-                           else request.get("phase"), "evaluator_threads": request.get("threads"),
-                           "parameters": request.get("params"), "result": result}
-                update(details, json.dumps(summary, indent=2))
-            update(log, tail(path, size=512 * 1024))
+            text = tail(path, size=512 * 1024)
+            if log.get("1.0", "end-1c") != text:
+                position, end = log.yview()
+                log.configure(state="normal")
+                log.delete("1.0", "end")
+                log.insert("1.0", text)
+                log.configure(state="disabled")
+                log.yview_moveto(1 if end >= .98 else position)
             dialog.after(1500, refresh_detail)
 
         refresh_detail()
 
     ttk.Button(log_row, text="Connection log", command=show_log).pack(side="left")
-    history.bind("<Double-1>", lambda event: show_log(history.identify_row(event.y)) if history.identify_row(event.y) else None)
+    history.bind("<Double-1>", lambda event: show_attempt(history.identify_row(event.y)))
     def refresh():
         nonlocal running, starting
         if not replies.empty():

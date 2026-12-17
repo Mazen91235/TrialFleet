@@ -59,6 +59,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    from desktop_attempt import detail_window, duration, heading, number, open_attempt, status_text, when
     from desktop_fields import scrollable
     from desktop_geometry import size_window
     from desktop_tour import Step, Tour, offer, tour_button, walk_tour
@@ -201,175 +202,48 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     ttk.Label(outer, textvariable=status, wraplength=1100, padding=(0, 8),
               style="Muted.TLabel").pack(anchor="w")
 
-    def when(stamp):
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)) if stamp else "—"
-
-    def duration(start, end):
-        if not start:
-            return "—"
-        seconds = int((end or time.time()) - start)
-        return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m {seconds % 60:02d}s"
-
-    def number(value):
-        return f"{value:.6g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
-
-    def heading(parent, text):
-        ttk.Label(parent, text=text.upper(), style="Eyebrow.TLabel").pack(anchor="w", pady=(16, 6))
-
-    def pairs(parent, rows, height=None):
-        """A two-column name/value table sized to its rows."""
-        holder = ttk.Frame(parent)
-        holder.pack(fill="x")
-        widget = ttk.Treeview(holder, columns=("Name", "Value"), show="headings", selectmode="browse",
-                              height=height or max(1, min(len(rows), 12)))
-        widget.heading("Name", text="Name")
-        widget.heading("Value", text="Value")
-        widget.column("Name", width=240, stretch=False)
-        widget.column("Value", width=520)
-        for name, value in rows:
-            widget.insert("", "end", values=(name, value))
-        widget.pack(side="left", fill="x", expand=True)
-        if len(rows) > 12:
-            bar = ttk.Scrollbar(holder, command=widget.yview)
-            widget.configure(yscrollcommand=bar.set)
-            bar.pack(side="right", fill="y")
-        return widget
-
-    def card_row(parent, items):
-        row = ttk.Frame(parent)
-        row.pack(fill="x", pady=(14, 0))
-        row.values = []  # Tk drops a variable's value once Python no longer references it.
-        for column, (label, value, accent) in enumerate(items):
-            row.columnconfigure(column, weight=1, uniform="cards")
-            row.values.append(tk.StringVar(master=row, value=value))
-            stat_card(row, label, row.values[-1], accent=accent).grid(
-                row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 10, 0))
-
-    def detail_window(title, size="980x720"):
-        dialog = tk.Toplevel(window, bg=navy)
-        dialog.title(title)
-        width, height = (int(part) for part in size.split("x"))
-        size_window(dialog, (width, height), (580, 390))
-        holder = ttk.Frame(dialog, padding=(18, 14))
-        holder.pack(fill="both", expand=True)
-        return dialog, holder
-
     def selected(widget):
         return next(iter(widget.selection()), None)
-
-    def status_text(status):
-        return {"passed": "✓ Passed", "failed": "✕ Failed", "running": "● Running", "expired": "Expired",
-                "cancelled": "Cancelled"}.get(status, status.title())
 
     def show_attempt(widget=history_view, lease=None):
         lease = lease or selected(widget)
         if not lease:
             return
-        dialog, holder = detail_window("Attempt " + lease[:12])
-        header = ttk.Frame(holder)
-        header.pack(fill="x")
-        title = tk.StringVar(master=dialog)
-        subtitle = tk.StringVar(master=dialog)
-        ttk.Label(header, textvariable=title, style="Title.TLabel").pack(anchor="w")
-        ttk.Label(header, textvariable=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
-        tabs_box = ttk.Notebook(holder)
-        tabs_box.pack(fill="both", expand=True, pady=(12, 0))
-        overview_tab = ttk.Frame(tabs_box)
-        log_tab = ttk.Frame(tabs_box, padding=8)
-        tabs_box.add(overview_tab, text="Overview")
-        tabs_box.add(log_tab, text="Log")
-        page = scrollable(overview_tab, padding=(6, 0, 14, 10))
-        log_box = text_widget(log_tab, wrap="none", font=("Consolas", 10), padx=10, pady=8)
-        log_scroll = ttk.Scrollbar(log_tab, command=log_box.yview)
-        log_box.configure(yscrollcommand=log_scroll.set)
-        log_scroll.pack(side="right", fill="y")
-        log_box.pack(side="left", fill="both", expand=True)
-        actions = ttk.Frame(holder)
-        actions.pack(fill="x", pady=(10, 0))
-        latest = {}
 
-        def copy_params():
-            window.clipboard_clear()
-            window.clipboard_append(json.dumps(latest["data"]["params"], indent=2, sort_keys=True))
-            set_status("Copied the trial's parameters as JSON.")
+        def fetch():
+            attempt = store.outcome(lease)
+            data = {name: attempt[name] for name in ("trial", "phase", "status", "started", "ended",
+                                                     "metrics", "params", "threads", "slots", "log_bytes",
+                                                     "artifact_sha")}
+            device = attempt["device"]
+            data["device"] = model["devices"].get(device, {}).get("name", device[:12])
+            data["objectives"] = objectives
+            data["artifact"] = (f"{attempt['artifact_bytes'] / 1024:.1f} KiB"
+                                if attempt["artifact_sha"] else "None")
+            result = attempt["result"]
+            data["problem"] = result.get("error") or result.get("message") or result.get("reason")
+            if data["status"] == "passed" and data["phase"] == "verify" and all(
+                    name in data["metrics"] for name in objectives):
+                passed = (model["trials"][row["trial"]]["metrics"] for row in model["attempts"].values()
+                          if row["status"] == "passed" and model["trials"][row["trial"]]["phase"] == "verify")
+                scores = [score(store.campaign, metrics) for metrics in passed
+                          if all(name in metrics for name in objectives)]
+                mine = score(store.campaign, data["metrics"])
+                data["rank"] = f"#{sum(value < mine for value in scores) + 1} of {len(scores)}"
+            return data, store.attempt_events(lease)
 
-        ttk.Button(actions, text="Copy parameters", command=copy_params).pack(side="left")
-
-        def render(data, events):
-            for child in page.winfo_children():
-                child.destroy()
-            device = model["devices"].get(data["device"], {}).get("name", data["device"][:12])
-            phase = "Worker test" if data["phase"] == "qualify" else data["phase"].title()
-            title.set(f"Trial {data['trial']}  ·  {phase}  ·  {status_text(data['status'])}")
-            subtitle.set(f"On {device}  ·  started {when(data['started'])}  ·  "
-                         f"took {duration(data['started'], data['ended'])}  ·  attempt {lease[:12]}")
-            metrics = data["metrics"]
-            objectives = store.campaign["objectives"]
-            items = [(name.replace("_", " "), number(metrics[name]), index == 0)
-                     for index, name in enumerate(objectives) if name in metrics][:3]
-            if data["status"] == "passed" and data["phase"] == "verify" and all(name in metrics for name in objectives):
-                scores = sorted(score(store.campaign, model["trials"][row["trial"]]["metrics"])
-                                for row in model["attempts"].values()
-                                if row["status"] == "passed" and model["trials"][row["trial"]]["phase"] == "verify"
-                                and all(name in model["trials"][row["trial"]]["metrics"] for name in objectives))
-                mine = score(store.campaign, metrics)
-                items.append(("Rank", f"#{sum(value < mine for value in scores) + 1} of {len(scores)}", False))
-            if items:
-                card_row(page, items)
-            heading(page, "Parameters")
-            pairs(page, [(name, number(value)) for name, value in sorted(data["params"].items())])
-            others = [(name, number(value)) for name, value in sorted(metrics.items()) if name not in objectives]
-            if others:
-                heading(page, "Other metrics")
-                pairs(page, others)
-            result = data.get("result") or {}
-            problem = result.get("error") or result.get("message") or result.get("reason")
-            if problem:
-                heading(page, "What went wrong")
-                ttk.Label(page, text=str(problem), wraplength=860, foreground="#f87171").pack(anchor="w")
-            facts = [("Evaluator threads", data.get("threads")), ("Slots", data.get("slots")),
-                     ("Log size", f"{data.get('log_bytes', 0) / 1024:.1f} KiB"),
-                     ("Artifact", f"{data.get('artifact_bytes', 0) / 1024:.1f} KiB" if data.get("artifact_sha") else "None"),
-                     ("Artifact SHA-256", data.get("artifact_sha") or "—")]
-            heading(page, "Run details")
-            pairs(page, [(name, number(value)) for name, value in facts])
-            if events:
-                heading(page, "Timeline")
-                pairs(page, [(when(event["at"]), event["message"]) for event in events])
-
-        def draw():
-            if not dialog.winfo_exists():
-                return
-            try:
-                data = store.outcome(lease)
-                events = store.attempt_events(lease)
-            except ValueError:
-                dialog.destroy()
-                return
-            key = json.dumps([data, events], sort_keys=True, default=str)
-            if key != latest.get("key"):
-                latest.update(key=key, data=data)
-                render(data, events)
+        def read_log():
             stream = io.BytesIO()
             store.evidence(lease, "log", stream, tail_bytes=28000)
-            text = stream.getvalue().decode("utf-8", errors="replace") or "No log yet."
-            if text != log_box.get("1.0", "end-1c"):
-                position = log_box.yview()
-                log_box.configure(state="normal")
-                log_box.delete("1.0", "end")
-                log_box.insert("end", text)
-                log_box.configure(state="disabled")
-                log_box.yview_moveto(1 if position[1] >= .98 else position[0])
-            dialog.after(2200, draw)
+            return stream.getvalue().decode("utf-8", errors="replace")
 
-        draw()
-        return dialog
+        return open_attempt(window, lease, fetch, read_log, text_widget, set_status)
 
     def show_device():
         device = selected(device_view)
         if not device:
             return
-        dialog, holder = detail_window("Device details", "1040x760")
+        dialog, holder = detail_window(window, "Device details", (1040, 760))
         title = tk.StringVar(master=dialog)
         subtitle = tk.StringVar(master=dialog)
         ttk.Label(holder, textvariable=title, style="Title.TLabel").pack(anchor="w")

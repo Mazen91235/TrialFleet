@@ -17,13 +17,41 @@ from internet_tunnel import InternetTunnel, QUICK_URL, ready as internet_origin_
 from protocol import server
 from search import load_campaign
 from store import Store
-from worker_app import attempt_rows, best_local, launch_worker, safe_read, tail
+from worker_app import attempt_rows, best_local, launch_worker, local_attempt, safe_read, tail
 from worker import Worker, cleanup_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopTests(unittest.TestCase):
+    def test_local_attempt_shows_live_details_then_late_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "request.json").write_text(json.dumps({
+                "id": "Q-3", "phase": "verify", "qualification": True, "assigned_at": time.time(),
+                "threads": 4, "params": {"clock": 17}, "objectives": {"latency": {"direction": "min"}},
+            }))
+            (folder / "output.log").write_bytes(b"log\n")
+            running, timeline = local_attempt(folder, active=True)
+            self.assertEqual((running["status"], running["phase"], running["threads"], running["log_bytes"]),
+                             ("running", "qualify", 4, 4))
+            self.assertIsNone(running["slots"])
+            self.assertEqual([event["message"] for event in timeline], ["Attempt assigned"])
+            (folder / "artifact.tar.gz").write_bytes(b"e" * 1024)
+            (folder / "result.json").write_text(json.dumps({
+                "status": "passed", "metrics": {"latency": 9, "cycles": 60}, "artifact_sha": "fixture-sha",
+            }))
+            reporting, _ = local_attempt(folder, active=False)
+            self.assertEqual(reporting["status"], "reporting")
+            (folder / "ack.json").write_text('{"accepted": false, "evidence_received": true, "status": "expired"}')
+            finished, timeline = local_attempt(folder, active=False)
+            self.assertEqual(finished["status"], "late evidence")
+            self.assertEqual(finished["params"], {"clock": 17})
+            self.assertEqual(finished["metrics"], {"latency": 9, "cycles": 60})
+            self.assertEqual((finished["artifact"], finished["artifact_sha"]), ("1.0 KiB", "fixture-sha"))
+            self.assertEqual([event["message"] for event in timeline],
+                             ["Attempt assigned", "Local result saved", "Coordinator retained late evidence"])
+
     def test_configured_cleanup_keeps_logs_result_and_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
