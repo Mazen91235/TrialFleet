@@ -1,0 +1,106 @@
+name: Transfer validated v0.3.15 installers
+on:
+  push:
+    branches: [release-v0.3.15-assets]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download, verify and attach the existing build outputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run watch 50193985082 --interval 10 --exit-status --compact
+          gh run download 50193985082 --name windows-x64 --name linux-x64 --dir "${RUNNER_TEMP}/packages"
+          python3 - "${RUNNER_TEMP}/packages" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          downloads = []
+          for target in ("windows-x64", "linux-x64"):
+              manifest = json.loads((root / target / "packages.json").read_bytes())
+              assert manifest["version"] == "0.3.15"
+              assert all(row["platform"] == target for row in manifest["downloads"])
+              downloads.extend(manifest["downloads"])
+          assert len(downloads) == 4
+          assert {(row["app"], row["platform"]) for row in downloads} == {
+              (app, platform) for app in ("coordinator", "worker") for platform in ("windows-x64", "linux-x64")
+          }
+          for row in downloads:
+              assert row["url"] == Path(row["url"]).name
+              package = root / row["platform"] / row["url"]
+              with package.open("rb") as file:
+                  assert hashlib.file_digest(file, "sha256").hexdigest() == row["sha256"]
+              assert package.stat().st_size == row["size"]
+          PY
+          mapfile -t archives < <(find "${RUNNER_TEMP}/packages" -type f -name 'trialfleet-*-0.3.15-*' -print)
+          test "${#archives[@]}" -eq 4
+          mkdir -p "${RUNNER_TEMP}/package-manifests/"{windows-x64,linux-x64}
+          for target in windows-x64 linux-x64; do
+            cp "${RUNNER_TEMP}/packages/$target/packages.json" "${RUNNER_TEMP}/package-manifests/$target/"
+          done
+          for asset in "${archives[@]}"; do
+            if ! gh api "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.tag_name == "v0.3.15" and .draft) | .assets[] | select(.state == "uploaded") | .name' | grep -Fxq -- "$(basename "$asset")"; then
+              gh release upload v0.3.15 "$asset"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests
+          path: ${{ runner.temp }}/package-manifests/
+          if-no-files-found: error
+
+  upgrade:
+    needs: transfer
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: windows-x64
+          - runner: ubuntu-24.04
+            target: linux-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb xauth
+      - run: python -m pip install -r requirements.txt
+      - name: Download v0.3.14 installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: gh release download v0.3.14 --pattern "trialfleet-*$TARGET*" --dir .build/previous
+      - name: Verify the live feed and packaged updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..84}; do
+            if curl -fsSL https://github.com/Mazen91235/TrialFleet/releases/latest/download/releases.json | grep -q '"version": "0.3.15"'; then
+              if [ "$RUNNER_OS" = Linux ]; then
+                xvfb-run -a python -u scripts/release-update-smoke.py
+              else
+                python -u scripts/release-update-smoke.py
+              fi
+              exit
+            fi
+            sleep 5
+          done
+          exit 1
