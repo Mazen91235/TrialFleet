@@ -180,8 +180,9 @@ def cleanup_run(folder, patterns):
 
 class Worker:
     def __init__(self, client, root, commands, *, limit=1, threads=4, interval=3, backoff=BACKOFF,
-                 status_file=None, stop_file=None, gpu_ids=None, cleanup=(), host_storage=None):
+                 status_file=None, stop_file=None, gpu_ids=None, cleanup=(), host_storage=None, discovery=None):
         self.client = client
+        self.discovery = discovery
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.commands = commands
@@ -193,6 +194,7 @@ class Worker:
         self.jobs = {}
         self.sampler = Sampler()
         self.reports = {}
+        self.evidence_chunk_sizes = {}
         self.status_file = status_file
         self.stop_file = stop_file
         self.health = {}
@@ -290,10 +292,14 @@ class Worker:
         if (folder / (kind + "-closed.json")).exists():
             return True
         offset = read(checkpoint) if checkpoint.exists() else 0
+        stream = (folder.name, kind)
+        max_chunk = 1024 * 1024
+        min_chunk = 8 * 1024
+        chunk_size = self.evidence_chunk_sizes.get(stream, max_chunk)
         with path.open("rb") as file:
             for _ in range(cap):
                 file.seek(offset)
-                data = file.read(1024 * 1024)
+                data = file.read(chunk_size)
                 if not data:
                     if not offset or folder.name in self.jobs:
                         return True
@@ -304,7 +310,19 @@ class Worker:
                     offset = reply["offset"]
                     write(checkpoint, offset)
                     continue
-                reply = self.client.chunk(folder.name, kind, offset, data)
+                start = time.monotonic()
+                try:
+                    reply = self.client.chunk(folder.name, kind, offset, data)
+                except OSError as exc:
+                    if not isinstance(exc, urllib.error.HTTPError) or exc.code in (408, 429, 500, 502, 503, 504):
+                        self.evidence_chunk_sizes[stream] = max(min_chunk, chunk_size // 2)
+                        if chunk_size > min_chunk:
+                            print(f"{kind.capitalize()} upload for {folder.name[:12]} interrupted at {offset} bytes "
+                                  f"({type(exc).__name__}); retrying with smaller chunks.", flush=True)
+                    raise
+                if reply["offset"] == offset + len(data) and time.monotonic() - start < 2:
+                    chunk_size = min(max_chunk, 2 * chunk_size)
+                    self.evidence_chunk_sizes[stream] = chunk_size
                 offset = reply["offset"]
                 write(checkpoint, offset)
                 if reply["closed"]:
@@ -324,6 +342,8 @@ class Worker:
                 if log_done:
                     reply = self.client.call("finish", lease=folder.name, result=result)
                     write(folder / "ack.json", reply)
+                    for kind in ("log", "artifact"):
+                        self.evidence_chunk_sizes.pop((folder.name, kind), None)
                     if self.cleanup:
                         self.clean_acknowledged(folder)
         except (OSError, urllib.error.URLError) as exc:
@@ -412,6 +432,8 @@ class Worker:
                 with contextlib.suppress(OSError, ValueError, TypeError):
                     self.apply_timing(read(self.timing_path), persist=False)
             self.publish_status("Connecting")
+            if self.discovery:
+                self.discover_endpoint()
             try:
                 while not self.stop.is_set() and not (self.stop_file and self.stop_file.exists()):
                     now = time.monotonic()
@@ -472,9 +494,15 @@ class Worker:
                                                      result={"status": "environment", "reason": str(exc)})
                             self.publish_status("Online")
                         except (OSError, urllib.error.URLError) as exc:
-                            if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+                            if self.discover_endpoint():
+                                poll_at = time.monotonic()
+                                check_reconnect_at = poll_at
+                                continue
+                            if self.discovery is None and isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
                                 raise ValueError("Coordinator rejected the worker credential") from exc
                             delay = self.backoff[min(failures, len(self.backoff) - 1)]
+                            if self.discovery:
+                                delay = min(delay, 10)
                             failures += 1
                             poll_at = now + delay
                             check_reconnect_at = now + self.interval
@@ -497,6 +525,19 @@ class Worker:
                 for thread in reports:
                     thread.join(max(0, until - time.monotonic()))
                 self.publish_status("Stopped")
+
+    def discover_endpoint(self):
+        if self.discovery is None:
+            return False
+        try:
+            endpoint = self.discovery.lookup()
+        except (OSError, ValueError):
+            return False
+        if endpoint == self.client.endpoint:
+            return False
+        self.client.endpoint = endpoint
+        print("Found the Coordinator's updated public address.", flush=True)
+        return True
 
 
 def main(argv=None):
@@ -539,11 +580,20 @@ def main(argv=None):
         parser.error("--gpus takes comma-separated GPU indices, such as 0,1")
     command = args.adapter_command or ([sys.executable, "evaluate", args.adapter] if FROZEN
                                        else [sys.executable, str(ROOT / "evaluate.py"), args.adapter])
+    from rendezvous import Discovery, load_settings
+    discovery = None
+    if settings := load_settings(args.credential_file):
+        try:
+            discovery = Discovery(settings, Path(args.state) / "discovery-endpoint.json")
+        except ImportError as exc:
+            parser.error(f"Install the cryptography dependency in the Worker Python environment: {exc}")
+        if args.ca or args.windows_python or args.windows_relay:
+            parser.error("Internet address discovery requires public HTTPS and the default certificate store.")
     worker = Worker(Client(args.endpoint, args.credential_file.read_text().strip(), args.ca,
                            args.windows_python, args.windows_relay),
                     args.state, {args.adapter_name or args.adapter: command},
                     limit=args.slots, threads=args.threads, status_file=args.status_file, stop_file=args.stop_file,
-                    gpu_ids=gpu_ids, cleanup=cleanup, host_storage=args.host_storage)
+                    gpu_ids=gpu_ids, cleanup=cleanup, host_storage=args.host_storage, discovery=discovery)
     signal.signal(signal.SIGTERM, lambda *_: worker.stop.set())
     try:
         worker.run()

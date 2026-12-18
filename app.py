@@ -17,7 +17,8 @@ from collections import Counter
 from pathlib import Path
 
 from protocol import server
-from desktop_runtime import hidden_window, spawn_child, stop_child, worker_command
+from desktop_runtime import hidden_window, spawn_child, state_home, stop_child, worker_command
+from rendezvous import Publisher
 from records import export, journal
 from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
@@ -361,7 +362,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 messagebox.showerror(title, str(exc), parent=dialog)
                 return
             secret["credential"] = f"{enrolled}.{token}"
-            code = make_code(endpoint, secret["credential"], ca)
+            discovery = tunnel.publisher.settings if tunnel and tunnel.publisher else None
+            code = make_code(endpoint, secret["credential"], ca, discovery)
             output.configure(state="normal")
             output.insert("end", code)
             output.configure(state="disabled")
@@ -386,10 +388,14 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 button.configure(state="normal" if available else "disabled")
                 if tunnel.error:
                     message = tunnel.error
+                elif tunnel.discovery_error:
+                    message = tunnel.discovery_error
                 elif tunnel.url and not available:
                     message = "The Internet tunnel disconnected. Reopen the campaign to restart it."
                 elif available:
-                    message = (f"{tunnel.provider} connected. This temporary address may change after a disconnect."
+                    message = (f"{tunnel.provider} connected. Workers can discover new addresses automatically."
+                               if tunnel.publisher else
+                               f"{tunnel.provider} connected. This temporary address may change after a disconnect."
                                if tunnel.temporary else
                                "Stable tunnel address is ready for workers on other networks.")
                 elif tunnel.waiting_for_endpoint:
@@ -931,8 +937,18 @@ def main(argv=None):
 def run_coordinator(store, args):
     if args.internet and (args.bind != "127.0.0.1" or args.cert or args.key):
         raise ValueError("Internet mode requires the loopback HTTP listener (127.0.0.1).")
+    publisher = None
+    if args.internet:
+        service = os.environ.get("TRIALFLEET_DISCOVERY_URL", "").strip()
+        if not service:
+            for path in (state_home() / "rendezvous-url.txt", ROOT / "rendezvous-url.txt"):
+                if path.is_file():
+                    service = path.read_text(encoding="utf-8").strip()
+                    break
+        if service:
+            publisher = Publisher(service, Path(str(store.path.resolve()) + ".discovery.key"))
     coordinator = start_service(store, args)
-    tunnel = InternetTunnel(coordinator.server_address[1]) if args.internet else None
+    tunnel = InternetTunnel(coordinator.server_address[1], publisher=publisher) if args.internet else None
     errors = queue.Queue()
     stop = threading.Event()
     housekeeping = threading.Thread(target=maintenance, args=(store, errors, stop), daemon=True)
@@ -940,12 +956,12 @@ def run_coordinator(store, args):
     try:
         if args.headless:
             print(f"Listening on {coordinator.server_address}", flush=True)
-            advertised = not tunnel
+            advertised = None
             while not stop.wait(2):
-                if not advertised and tunnel.endpoint:
+                if tunnel and tunnel.endpoint and tunnel.endpoint != advertised:
                     print(f"Internet address: {tunnel.endpoint}", flush=True)
-                    advertised = True
-                elif not advertised and tunnel.error:
+                    advertised = tunnel.endpoint
+                elif tunnel and not tunnel.publisher and not advertised and tunnel.error:
                     raise RuntimeError(tunnel.error)
                 store.snapshot()
                 while not errors.empty():

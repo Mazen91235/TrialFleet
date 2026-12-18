@@ -114,7 +114,7 @@ class Client:
                                                   RejectRedirects())
 
     def call(self, operation, **data):
-        timeout = 2 if operation == "reconnect" else 12
+        timeout = {"reconnect": 2, "chunk": 60, "finish": 60}.get(operation, 12)
         if self.relay:
             return self.windows_call(operation, data, timeout)
         request = urllib.request.Request(self.endpoint + "/" + operation, json.dumps(data).encode(),
@@ -154,13 +154,18 @@ class RejectRedirects(urllib.request.HTTPRedirectHandler):
 @functools.lru_cache(maxsize=32)
 def tunnel_addresses(host, _minute):
     query = urllib.parse.urlencode({"name": host, "type": "A"})
-    request = urllib.request.Request("https://cloudflare-dns.com/dns-query?" + query,
-                                     headers={"Accept": "application/dns-json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirects())
-    with opener.open(request, timeout=3) as response:
-        answer = json.loads(response.read(16384))
-    addresses = [ipaddress.IPv4Address(row["data"]) for row in answer.get("Answer", []) if row["type"] == 1]
-    return [str(ip) for ip in addresses if ip.is_global]
+    for resolver in ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"):
+        request = urllib.request.Request(resolver + "?" + query, headers={"Accept": "application/dns-json"})
+        try:
+            with opener.open(request, timeout=3) as response:
+                answer = json.loads(response.read(16384))
+            addresses = [ipaddress.IPv4Address(row["data"]) for row in answer.get("Answer", []) if row["type"] == 1]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if public := [str(ip) for ip in addresses if ip.is_global]:
+            return public
+    raise OSError("No public IPv4 address from the tunnel DNS resolvers")
 
 
 def connect_tunnel(address, timeout, source_address):

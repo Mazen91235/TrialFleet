@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent
 BUILDS = ROOT / ".build"
 DIST = ROOT / "dist"
 SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py", "runtime_config.py",
+                "rendezvous.py",
                 "legacy_workloads.py")
 
 
@@ -28,6 +29,9 @@ def freeze(name, script, destination, *, windowed=False):
     if windowed:
         command += ["--windowed", "--add-data", f"{ROOT / 'VERSION'}:.",
                     "--add-data", f"{ROOT / 'campaigns'}:campaigns"]
+        discovery = ROOT / "rendezvous-url.txt"
+        if name == "trialfleet-coordinator" and discovery.is_file():
+            command += ["--add-data", f"{discovery}:."]
     else:
         command += ["--add-data", f"{ROOT / LEGACY_EVALUATOR}:{LEGACY_EVALUATOR.parent.as_posix()}"]
     subprocess.run([*command, str(ROOT / script)], cwd=ROOT, check=True)

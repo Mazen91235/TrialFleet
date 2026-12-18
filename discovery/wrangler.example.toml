@@ -1,0 +1,13 @@
+name = "trialfleet-discovery"
+main = "worker.mjs"
+compatibility_date = "2026-12-17"
+workers_dev = true
+preview_urls = false
+
+[[d1_databases]]
+binding = "DISCOVERY"
+database_name = "trialfleet-discovery"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[triggers]
+crons = ["15 * * * *"]

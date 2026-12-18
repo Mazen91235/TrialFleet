@@ -32,7 +32,7 @@ Download all four example files to one directory and replace the placeholder scr
 
 Use a new results database when the campaign definition or policy changes. Reuse the same worker registry for stable enrollments and credentials. A device's passing test is reusable when the adapter and qualification specification are identical, even when the optimization project's pinned revision changes.
 
-If the Coordinator address changes, select the existing device and use **Reconfigure** to issue a new join code. Apply it on the same Worker with the same data folder so it can resume sending queued evidence. **Removed devices → Delete** permanently erases Coordinator evidence from linked campaigns and refuses to delete a device that produced any historical best run.
+Internet Workers enrolled with a discovery-enabled code find the Coordinator automatically when its tunnel address changes. Keep the results database and its matching discovery key together when reopening the campaign, and keep each Worker’s spool in place so pending uploads can resume. Workers with older codes need one discovery-enabled code from **Reconfigure** on the existing device. Use **Reconfigure** for address changes in direct connection mode as well. **Removed devices → Delete** permanently erases Coordinator evidence from linked campaigns and refuses to delete a device that produced any historical best run.
 
 ## Worker-test structure
 

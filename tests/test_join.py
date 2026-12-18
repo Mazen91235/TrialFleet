@@ -4,12 +4,13 @@ import threading
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from join import ensure_certificate, make_code, read_code, save_code, self_signed_pem, worker_endpoint  # noqa: E402
-from protocol import Client, server  # noqa: E402
+from protocol import Client, server, tunnel_addresses  # noqa: E402
 from search import load_campaign  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -17,6 +18,16 @@ HEALTH = {"cpus": 4, "memory_free_mb": 4096, "disk_free_mb": 4096, "gpus": []}
 
 
 class JoinCodeTests(unittest.TestCase):
+    def test_cloudflare_dns_tries_an_independent_resolver_when_the_first_fails(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"Answer":[{"type":1,"data":"104.16.230.132"},{"type":1,"data":"127.0.0.1"}]}')
+        with patch("protocol.urllib.request.build_opener") as opener:
+            request = opener.return_value.open
+            request.side_effect = [urllib.error.URLError("connection failed"), response]
+            self.assertEqual(tunnel_addresses("dns-retry-fixture.trycloudflare.com", 0), ["104.16.230.132"])
+            self.assertTrue(request.call_args_list[1].args[0].full_url.startswith("https://dns.google/resolve?"))
+
     def test_round_trip_and_damage_is_explained(self):
         code = make_code("https://192.168.1.5:8765/", "abc.secret", "-----BEGIN CERTIFICATE-----\nx\n")
         record = read_code("  " + code[:20] + "\n" + code[20:] + " ")

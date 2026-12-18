@@ -93,7 +93,7 @@ def localhost_command(folder, local):
 
 
 class InternetTunnel:
-    def __init__(self, port, home=None):
+    def __init__(self, port, home=None, publisher=None):
         self.home = home if home is not None else state_home()
         self.port = port
         self.process = None
@@ -105,8 +105,37 @@ class InternetTunnel:
         self.error = None
         self.stop = threading.Event()
         self.lock = threading.Lock()
-        self.thread = threading.Thread(target=self.start, daemon=True)
+        self.publisher = publisher
+        self.discovery_error = None
+        self.thread = threading.Thread(target=self.supervise if publisher else self.start, daemon=True)
         self.thread.start()
+
+    def supervise(self):
+        while not self.stop.is_set():
+            self.start()
+            misses, next_update = 0, 0
+            while (endpoint := self.endpoint) and not self.stop.is_set():
+                if ready(endpoint):
+                    misses = 0
+                    if time.monotonic() >= next_update:
+                        try:
+                            self.publisher.publish(endpoint)
+                        except (OSError, ValueError) as exc:
+                            self.discovery_error = f"Address discovery update failed: {exc}"
+                            next_update = time.monotonic() + 10
+                        else:
+                            self.discovery_error = None
+                            next_update = time.monotonic() + 60
+                else:
+                    misses += 1
+                    if misses >= 3:
+                        break
+                self.stop.wait(8)
+            self.stop_helpers()
+            if not self.stop.is_set():
+                self.error = "The Internet tunnel disconnected. Retrying automatically…"
+                self.stop.wait(3)
+                self.error = None
 
     def start(self):
         try:
@@ -217,8 +246,13 @@ class InternetTunnel:
 
     def close(self):
         self.stop.set()
+        self.stop_helpers()
+
+    def stop_helpers(self):
         with self.lock:
             children = list(self.processes.values())
             self.processes.clear()
+            self.process = self.provider = self.url = None
+            self.waiting_for_endpoint = False
         for process in children:
             stop_child(process, timeout=2)

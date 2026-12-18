@@ -24,6 +24,25 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopTests(unittest.TestCase):
+    def test_evidence_transfer_retries_with_a_smaller_chunk_from_the_acknowledged_offset(self):
+        client = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = Worker(client, root, {})
+            lease = root / "attempt"
+            lease.mkdir()
+            archive = lease / "artifact.tar.gz"
+            archive.write_bytes(b"x" * (1024**2 + 10))
+            (lease / "artifact-offset.json").write_text("10")
+            client.chunk.side_effect = [TimeoutError(), {"offset": 524298, "closed": False}]
+            with self.assertRaises(TimeoutError):
+                worker.upload(lease, "artifact", archive, cap=1)
+            self.assertEqual((lease / "artifact-offset.json").read_text(), "10")
+            self.assertFalse(worker.upload(lease, "artifact", archive, cap=1))
+            self.assertEqual([(call.args[2], len(call.args[3])) for call in client.chunk.call_args_list],
+                             [(10, 1024**2), (10, 512 * 1024)])
+            self.assertEqual((lease / "artifact-offset.json").read_text(), "524298")
+
     def test_local_attempt_shows_live_details_then_late_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

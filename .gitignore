@@ -11,6 +11,9 @@ worker-state/
 *.sqlite-journal
 *.sqlite.lock
 *.key
+/.wrangler/
+/discovery/.wrangler/
+/discovery/wrangler.toml
 *.private.pem
 verified-*/
 public/

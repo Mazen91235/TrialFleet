@@ -6,6 +6,7 @@ worker can trust it. Treat a join code like a password: it is the credential.
 """
 import base64
 import datetime
+import hashlib
 import ipaddress
 import json
 import os
@@ -14,14 +15,17 @@ import tempfile
 import urllib.parse
 import zlib
 from pathlib import Path
+from rendezvous import metadata, sidecar, write_private
 
 PREFIX = "TF1-"
 
 
-def make_code(endpoint, credential, ca_pem=None):
+def make_code(endpoint, credential, ca_pem=None, discovery=None):
     record = {"endpoint": endpoint.rstrip("/"), "credential": credential}
     if ca_pem:
         record["ca"] = ca_pem
+    if discovery:
+        record["discovery"] = metadata(discovery)
     packed = zlib.compress(json.dumps(record, separators=(",", ":")).encode(), 9)
     return PREFIX + base64.urlsafe_b64encode(packed).decode().rstrip("=")
 
@@ -42,7 +46,12 @@ def read_code(code):
         raise ValueError("The join code is damaged. Create a new one on the coordinator.")
     if ca is not None and (not isinstance(ca, str) or "BEGIN CERTIFICATE" not in ca):
         raise ValueError("The join code's certificate is damaged. Create a new one on the coordinator.")
-    return {"endpoint": endpoint, "credential": credential, "ca": ca, "device": device}
+    result = {"endpoint": endpoint, "credential": credential, "ca": ca, "device": device}
+    if "discovery" in record:
+        if address.scheme != "https" or ca:
+            raise ValueError("Discovery requires a public HTTPS join code")
+        result["discovery"] = metadata(record["discovery"])
+    return result
 
 
 def save_code(record, folder):
@@ -50,6 +59,12 @@ def save_code(record, folder):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     credential = folder / "device.token"
+    if record.get("discovery"):
+        value = metadata(record["discovery"])
+        value["credential_sha256"] = hashlib.sha256(record["credential"].encode()).hexdigest()
+        write_private(sidecar(credential), json.dumps(value))
+    else:
+        sidecar(credential).unlink(missing_ok=True)
     fd, temporary = tempfile.mkstemp(dir=folder, prefix=".device-token-")
     try:
         with os.fdopen(fd, "w") as file:
