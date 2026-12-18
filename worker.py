@@ -18,6 +18,7 @@ from pathlib import Path
 
 from protocol import Client
 from runtime_config import DEFAULT_TIMING, validate_timing
+from reporting import evidence_sizes
 from legacy_workloads import LEGACY_ADAPTER, LEGACY_EVIDENCE
 from telemetry import Sampler
 from desktop_runtime import FROZEN, SleepGuard, hidden_window, restore_linux_library_path
@@ -237,6 +238,17 @@ class Worker:
         self.health["gpu_slots_free"] = len(self.free_gpus())
         return self.health
 
+    def reporting_sizes(self, pending):
+        totals = {}
+        for file in pending:
+            if file.parent.name in self.jobs:
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                result = read(file)
+                if isinstance(result, dict):
+                    totals[file.parent.name] = evidence_sizes(file.parent, result)
+        return totals
+
     def free_gpus(self):
         detected = range(len(self.health.get("gpus") or []))
         usable = self.gpu_ids if self.gpu_ids is not None else list(detected)
@@ -319,16 +331,20 @@ class Worker:
                     write(checkpoint, offset)
                     continue
                 start = time.monotonic()
+                endpoint = self.client.endpoint
                 try:
                     reply = self.client.chunk(folder.name, kind, offset, data)
                 except OSError as exc:
-                    if not isinstance(exc, urllib.error.HTTPError) or exc.code in (408, 429, 500, 502, 503, 504):
+                    if endpoint == self.client.endpoint and (
+                            not isinstance(exc, urllib.error.HTTPError) or exc.code in (408, 429, 500, 502, 503, 504)):
                         self.evidence_chunk_sizes[stream] = max(min_chunk, chunk_size // 2)
                         if chunk_size > min_chunk:
                             print(f"{kind.capitalize()} upload for {folder.name[:12]} interrupted at {offset} bytes "
                                   f"({type(exc).__name__}); retrying with smaller chunks.", flush=True)
                     raise
-                if reply["offset"] == offset + len(data) and time.monotonic() - start < 2:
+                if self.client.endpoint != endpoint:
+                    chunk_size = max_chunk
+                elif reply["offset"] == offset + len(data) and time.monotonic() - start < 2:
                     chunk_size = min(max_chunk, 2 * chunk_size)
                     self.evidence_chunk_sizes[stream] = chunk_size
                 offset = reply["offset"]
@@ -469,9 +485,11 @@ class Worker:
                             pids = {lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()}
                             health = self.sample_health(pids)
                             # A finished attempt also needs its lease renewed while its archive uploads.
-                            pending = [file.parent.name for file in self.root.glob("*/result.json")
+                            pending = [file for file in self.root.glob("*/result.json")
                                        if not (file.parent / "ack.json").exists()]
-                            reply = self.client.call("poll", health=health, leases=list(set(pids) | set(pending)),
+                            health["reporting"] = self.reporting_sizes(pending)
+                            leases = set(pids) | {file.parent.name for file in pending}
+                            reply = self.client.call("poll", health=health, leases=list(leases),
                                                      saved_tests=self.saved_tests())
                             if (recovery := reply.get("qualification_lease")) and re.fullmatch(r"[0-9a-f]{32}", recovery):
                                 folder = self.root / recovery
@@ -551,6 +569,7 @@ class Worker:
         if endpoint == self.client.endpoint:
             return False
         self.client.endpoint = endpoint
+        self.evidence_chunk_sizes.clear()
         print("Found the Coordinator's updated public address.", flush=True)
         return True
 

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent
 BUILDS = ROOT / ".build"
 DIST = ROOT / "dist"
 SOURCE_FILES = ("worker.py", "evaluate.py", "protocol.py", "telemetry.py", "desktop_runtime.py", "runtime_config.py",
-                "rendezvous.py", "worker_preflight.py",
+                "rendezvous.py", "worker_preflight.py", "reporting.py",
                 "legacy_workloads.py")
 
 

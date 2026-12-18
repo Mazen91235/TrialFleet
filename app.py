@@ -20,6 +20,7 @@ from protocol import server
 from desktop_runtime import hidden_window, spawn_child, state_home, stop_child, worker_command
 from rendezvous import Publisher
 from records import export, journal
+from reporting import coordinator_reporting
 from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
 from join import make_code, read_code, self_signed_pem, worker_endpoint
@@ -219,7 +220,9 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                                                      "metrics", "params", "threads", "slots", "log_bytes",
                                                      "artifact_sha")}
             device = attempt["device"]
-            data["device"] = model["devices"].get(device, {}).get("name", device[:12])
+            machine = model["devices"].get(device, {})
+            data["status"] = coordinator_reporting(attempt, machine.get("health", {})) or data["status"]
+            data["device"] = machine.get("name", device[:12])
             data["objectives"] = objectives
             data["artifact"] = (f"{attempt['artifact_bytes'] / 1024:.1f} KiB"
                                 if attempt["artifact_sha"] else "None")
@@ -282,7 +285,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 objectives = ", ".join(f"{name} {number(row['metrics'][name])}" for name in store.campaign["objectives"]
                                        if name in row["metrics"])
                 values[row["id"]] = (row["trial"], "Worker test" if row["phase"] == "qualify" else row["phase"],
-                                     status_text(row["status"]), when(row["started"]),
+                                     coordinator_reporting(row, health) or status_text(row["status"]), when(row["started"]),
                                      duration(row["started"], row["ended"]), objectives)
             sync(attempts_table, values)
             dialog.after(1500, draw)
@@ -394,6 +397,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                     message = tunnel.discovery_error
                 elif tunnel.url and not available:
                     message = "The Internet tunnel disconnected. Reopen the campaign to restart it."
+                elif available and tunnel.publisher and tunnel.provider == "localhost.run":
+                    message = "localhost.run connected. Preparing Cloudflare for faster transfers…"
                 elif available:
                     message = (f"{tunnel.provider} connected. Workers can discover new addresses automatically."
                                if tunnel.publisher else
@@ -719,6 +724,11 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                      f" • {counts['passed']} passed • {counts['failed']} failed"
                      f" • {counts['interrupted'] + counts['cancelled']} stopped{note}")
 
+        reports = {attempt["id"]: label for attempt in attempts
+                   if (label := coordinator_reporting(attempt, model["devices"][attempt["device"]]["health"]))}
+        reports_by_trial = {attempt["trial"]: reports[attempt["id"]] for attempt in attempts
+                            if attempt["id"] in reports}
+
         def display_health(row):
             health = row["health"]
             online = row["seen"] and now - row["seen"] < store.offline_seconds
@@ -726,6 +736,10 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                          for attempt in attempts)
             state_text = ("Removed" if not row["enabled"] else "Awaiting worker" if not row["seen"]
                           else f"Online · {active} active" if online else "Stale")
+            worker_reports = [reports[attempt["id"]] for attempt in attempts
+                              if attempt["device"] == row["id"] and attempt["id"] in reports]
+            if online and worker_reports:
+                state_text = worker_reports[0] if len(worker_reports) == 1 else f"Reporting {len(worker_reports)} trials"
             if row["reconnect_pending"]:
                 state_text = "Reconnect queued"
             elif row["enabled"] and row.get("campaign_blocked"):
@@ -754,7 +768,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for row in trials:
             reason = json.loads(row.get("result") or "{}").get("reason", "")
             if row["phase"] != "qualify":
-                trial_status = WAITING_FOR_WORKER if row["id"] in waiting else row["status"]
+                trial_status = (WAITING_FOR_WORKER if row["id"] in waiting
+                                else reports_by_trial.get(row["id"], row["status"]))
                 label = f"{row['id']} (retry of {row['retry_of']})" if row.get("retry_of") else row["id"]
                 planned[str(row["id"])] = (label, row["phase"], trial_status,
                                            json.dumps(row["params"], sort_keys=True), reason)
@@ -772,7 +787,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             metrics = ", ".join(f"{key} {value:.5g}" for key, value in trial["metrics"].items()
                                 if key in store.campaign["objectives"]) if row["status"] == "passed" else ""
             phase = "Worker test" if trial["phase"] == "qualify" else trial["phase"]
-            return (row["trial"], phase, device, row["status"],
+            return (row["trial"], phase, device, reports.get(row["id"], row["status"]),
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["started"])),
                     metrics, row["id"][:12])
 

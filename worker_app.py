@@ -23,6 +23,7 @@ from desktop_runtime import (FROZEN, ROOT, SleepGuard, hidden_window, kill_tree,
                              spawn_child, state_home, worker_command)
 from desktop_theme import dark_theme
 from desktop_updates import VERSION, configure_feed, configure_key, require_latest
+from reporting import acknowledged_offsets, evidence_sizes, reporting_label
 from search import score
 from worker import read, write
 from update_install import mark_ready
@@ -223,6 +224,8 @@ def local_attempt(folder, active):
     log_size = file_info(folder / "output.log")[0]
     artifact_size, artifact_time = file_info(folder / "artifact.tar.gz")
     outcome = local_outcome(result, receipt, active)
+    if outcome == "Reporting":
+        outcome = reporting_label(evidence_sizes(folder, result), acknowledged_offsets(folder))
     events = [{"at": started, "message": "Attempt assigned"}] if started else []
     if ended:
         events.append({"at": ended, "message": "Local result saved"})
@@ -253,6 +256,8 @@ def attempt_rows(root, active):
         result = safe_read(path.parent / "result.json")
         ack = safe_read(path.parent / "ack.json")
         outcome = local_outcome(result, ack, lease in active)
+        if outcome == "Reporting":
+            outcome = reporting_label(evidence_sizes(path.parent, result), acknowledged_offsets(path.parent))
         rows.append((path, outcome, request, result))
     return sorted(rows, key=lambda row: (row[2]["lease"] not in active, -row[2].get("assigned_at", 0)))
 
@@ -588,8 +593,10 @@ def main():
             rows = attempt_rows(root, active)
             process_stats = data.get("health", {}).get("processes", {})
             active_labels = []
-            for path, _, request, _ in rows:
-                if path.parent.name in active:
+            for path, outcome, request, _ in rows:
+                if outcome.startswith("Reporting"):
+                    active_labels.append(f"Trial {request['id']}  •  {outcome}")
+                elif path.parent.name in active:
                     resource = process_stats.get(path.parent.name, {})
                     cpu, rss = resource.get("cpu_pct_capacity"), resource.get("rss_mb_sum")
                     parts = [f"Trial {request['id']}"]

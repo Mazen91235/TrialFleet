@@ -25,6 +25,7 @@ ASSETS = {
 QUICK_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com(?![a-z0-9.-])")
 LOCALHOST_URL = re.compile(r"https://[a-z0-9-]+\.(?:app\.)?lhr\.life(?![a-z0-9.-])")
 STARTUP_SECONDS = 90
+CLOUDFLARE_RETRY_SECONDS = 15
 # Verified against the fingerprint published at localhost.run/docs/security.
 LOCALHOST_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAILVqOuSMnyeGDVO1lG6EaG5In/dXABCchhmHKkuRU2s9"
 
@@ -105,6 +106,9 @@ class InternetTunnel:
         self.error = None
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.publish_lock = threading.Lock()
+        self.cycle_stop = threading.Event()
+        self.cloudflare_attempt = None
         self.publisher = publisher
         self.discovery_error = None
         self.thread = threading.Thread(target=self.supervise if publisher else self.start, daemon=True)
@@ -113,32 +117,44 @@ class InternetTunnel:
     def supervise(self):
         while not self.stop.is_set():
             self.start()
-            misses, next_update = 0, 0
+            misses, next_update, next_cloudflare = 0, 0, time.monotonic() + CLOUDFLARE_RETRY_SECONDS
             while (endpoint := self.endpoint) and not self.stop.is_set():
+                if (self.temporary and self.provider == "localhost.run" and self.cloudflare_attempt
+                        and not self.cloudflare_attempt.is_alive() and time.monotonic() >= next_cloudflare):
+                    self.cloudflare_attempt = self.start_provider("Cloudflare", self.folder, self.env)
+                    next_cloudflare = time.monotonic() + CLOUDFLARE_RETRY_SECONDS
                 if ready(endpoint):
                     misses = 0
                     if time.monotonic() >= next_update:
                         try:
-                            self.publisher.publish(endpoint)
+                            with self.publish_lock:
+                                if endpoint == self.endpoint:
+                                    self.publisher.publish(endpoint)
                         except (OSError, ValueError) as exc:
                             self.discovery_error = f"Address discovery update failed: {exc}"
                             next_update = time.monotonic() + 10
                         else:
                             self.discovery_error = None
                             next_update = time.monotonic() + 60
-                else:
+                elif endpoint == self.endpoint:
                     misses += 1
                     if misses >= 3:
                         break
                 self.stop.wait(8)
             self.stop_helpers()
             if not self.stop.is_set():
-                self.error = "The Internet tunnel disconnected. Retrying automatically…"
+                self.error = "The Internet tunnel disconnected. Retrying automaticallyÃ¢â‚¬Â¦"
                 self.stop.wait(3)
                 self.error = None
 
     def start(self):
         try:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                self.cycle_stop = threading.Event()
+                self.cloudflare_attempt = None
+                self.temporary = True
             env = dict(os.environ)
             if FROZEN and platform.system() == "Linux":
                 restore_linux_library_path(env)
@@ -167,25 +183,40 @@ class InternetTunnel:
             if endpoint:
                 self.run_provider("Cloudflare", folder, env, endpoint)
             else:
-                attempts = [threading.Thread(target=self.run_provider, args=(name, folder, env), daemon=True)
-                            for name in ("Cloudflare", "localhost.run")]
-                for attempt in attempts:
-                    attempt.start()
-                for attempt in attempts:
-                    attempt.join()
+                self.folder, self.env = folder, env
+                self.cloudflare_attempt = self.start_provider("Cloudflare", folder, env)
+                fallback = self.start_provider("localhost.run", folder, env)
+                attempts = (self.cloudflare_attempt, fallback)
+                if self.publisher:
+                    # Supervise the first usable address while Cloudflare continues preparing.
+                    while not self.endpoint and any(t.is_alive() for t in attempts) and not self.stop.wait(.2):
+                        pass
+                else:
+                    for attempt in attempts:
+                        attempt.join()
             if not self.url and not self.stop.is_set():
                 self.error = f"No Internet tunnel reached the Worker API. See the provider logs in {folder}."
         except (OSError, ValueError) as exc:
             self.error = str(exc)
 
-    def run_provider(self, provider, folder, env, endpoint=""):
+    def start_provider(self, name, folder, env):
+        thread = threading.Thread(target=self.run_provider, args=(name, folder, env),
+                                  kwargs={"cycle_stop": self.cycle_stop}, daemon=True)
+        thread.start()
+        return thread
+
+    def run_provider(self, provider, folder, env, endpoint="", cycle_stop=None):
+        cycle_stop = self.cycle_stop if cycle_stop is None else cycle_stop
+        can_promote = bool(self.publisher and self.temporary and provider == "Cloudflare")
         log = folder / f"tunnel-{self.port}-{os.getpid()}-{provider}.log"
         deadline = time.monotonic() + STARTUP_SECONDS if self.temporary else float("inf")
         local = f"127.0.0.1:{self.port}"
         process = None
+        next_promotion = 0
 
         def cancelled():
-            return self.stop.is_set() or bool(self.url) or time.monotonic() >= deadline
+            return (self.stop.is_set() or cycle_stop.is_set() or time.monotonic() >= deadline
+                    or bool(self.url and not (can_promote and self.provider == "localhost.run")))
 
         try:
             if cancelled():
@@ -215,19 +246,36 @@ class InternetTunnel:
                     allocated = match.group() if match else ""
                 if allocated:
                     self.waiting_for_endpoint = True
-                    if ready(allocated):
-                        with self.lock:
+                    if time.monotonic() >= next_promotion and ready(allocated):
+                        with self.publish_lock:
                             if cancelled() or process.poll() is not None:
                                 return
-                            self.process = process
-                            self.provider = provider
-                            self.url = allocated
-                            losers = [child for name, child in self.processes.items() if name != provider]
-                            self.processes = {provider: process}
+                            if can_promote and self.provider == "localhost.run":
+                                try:
+                                    self.publisher.publish(allocated)
+                                except (OSError, ValueError) as exc:
+                                    self.discovery_error = f"Cloudflare handoff delayed: {exc}"
+                                    next_promotion = time.monotonic() + 5
+                                    continue
+                            with self.lock:
+                                if self.stop.is_set() or cycle_stop.is_set() or process.poll() is not None:
+                                    return
+                                if self.url and not (can_promote and self.provider == "localhost.run"):
+                                    return
+                                self.process = process
+                                self.provider = provider
+                                self.url = allocated
+                                self.error = self.discovery_error = None
+                                losers = [child for name, child in self.processes.items() if name != provider
+                                          and not (self.publisher and provider == "localhost.run"
+                                                   and name == "Cloudflare")]
+                                for name, child in list(self.processes.items()):
+                                    if child in losers:
+                                        del self.processes[name]
                         for loser in losers:
                             stop_child(loser, timeout=2)
                         return
-                self.stop.wait(0.5)
+                cycle_stop.wait(0.5)
             if not self.stop.is_set() and not self.url and time.monotonic() >= deadline:
                 raise ValueError("Timed out waiting for a public address to reach the Worker API.")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -235,13 +283,16 @@ class InternetTunnel:
                 output.write(f"\nTrialFleet: {exc}\n".encode("utf-8"))
         finally:
             with self.lock:
-                losing_process = self.processes.pop(provider, None) if process is not self.process else None
+                losing_process = None
+                if process is not self.process and self.processes.get(provider) is process:
+                    losing_process = self.processes.pop(provider, None)
             if losing_process is not None:
                 stop_child(losing_process, timeout=2)
 
     @property
     def endpoint(self):
-        if not self.stop.is_set() and self.process is not None and self.process.poll() is None:
+        process = self.process
+        if not self.stop.is_set() and process is not None and process.poll() is None:
             return self.url
 
     def close(self):
@@ -250,6 +301,7 @@ class InternetTunnel:
 
     def stop_helpers(self):
         with self.lock:
+            self.cycle_stop.set()
             children = list(self.processes.values())
             self.processes.clear()
             self.process = self.provider = self.url = None

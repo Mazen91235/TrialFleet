@@ -16,6 +16,7 @@ import worker_app
 from desktop_updates import available_update
 from internet_tunnel import InternetTunnel, QUICK_URL, ready as internet_origin_ready
 from protocol import server
+from reporting import coordinator_reporting
 from search import load_campaign
 from store import Store
 from worker_app import attempt_rows, best_local, launch_worker, local_attempt, safe_read, tail
@@ -44,6 +45,24 @@ class DesktopTests(unittest.TestCase):
                              [(10, 1024**2), (10, 512 * 1024)])
             self.assertEqual((lease / "artifact-offset.json").read_text(), "524298")
 
+    def test_discovered_address_resets_chunk_tuning_and_keeps_upload_offset(self):
+        client, discovery = Mock(), Mock()
+        client.endpoint = "https://bridge.app.lhr.life"
+        discovery.lookup.return_value = "https://primary.trycloudflare.com"
+        client.chunk.return_value = {"offset": 1048586, "closed": False}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = Worker(client, root, {}, discovery=discovery)
+            folder = root / "lease"
+            folder.mkdir()
+            archive = folder / "artifact.tar.gz"
+            archive.write_bytes(b"x" * (2 * 1024**2))
+            (folder / "artifact-offset.json").write_text("10")
+            worker.evidence_chunk_sizes[(folder.name, "artifact")] = 8192
+            self.assertTrue(worker.discover_endpoint())
+            self.assertFalse(worker.upload(folder, "artifact", archive, cap=1))
+            self.assertEqual((client.chunk.call_args.args[2], len(client.chunk.call_args.args[3])), (10, 1024**2))
+
     def test_local_attempt_shows_live_details_then_late_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -62,7 +81,7 @@ class DesktopTests(unittest.TestCase):
                 "status": "passed", "metrics": {"latency": 9, "cycles": 60}, "artifact_sha": "fixture-sha",
             }))
             reporting, _ = local_attempt(folder, active=False)
-            self.assertEqual(reporting["status"], "reporting")
+            self.assertEqual(reporting["status"], "reporting (0%)")
             (folder / "ack.json").write_text('{"accepted": false, "evidence_received": true, "status": "expired"}')
             finished, timeline = local_attempt(folder, active=False)
             self.assertEqual(finished["status"], "late evidence")
@@ -71,6 +90,24 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual((finished["artifact"], finished["artifact_sha"]), ("1.0 KiB", "fixture-sha"))
             self.assertEqual([event["message"] for event in timeline],
                              ["Attempt assigned", "Local result saved", "Coordinator retained late evidence"])
+
+    def test_reporting_uses_acknowledged_evidence_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "lease"
+            folder.mkdir()
+            (folder / "request.json").write_text(json.dumps({"id": 8, "lease": folder.name}))
+            (folder / "result.json").write_text('{"status":"passed"}')
+            (folder / "output.log").write_bytes(b"l" * 100)
+            (folder / "artifact.tar.gz").write_bytes(b"a" * 900)
+            (folder / "log-offset.json").write_text("100")
+            (folder / "artifact-offset.json").write_text("50")
+            self.assertEqual(local_attempt(folder, False)[0]["status"], "reporting (15%)")
+            self.assertEqual(attempt_rows(folder.parent, ())[0][1], "Reporting (15%)")
+            attempt = {"id": "lease", "status": "running", "log_bytes": 100, "artifact_bytes": 300}
+            health = {"reporting": {"lease": {"log": 100, "artifact": 900}}}
+            self.assertEqual(coordinator_reporting(attempt, health), "Reporting (40%)")
+            self.assertIsNone(coordinator_reporting(attempt, {}))
+            self.assertIsNone(coordinator_reporting(dict(attempt, status="passed"), health))
 
     def test_configured_cleanup_keeps_logs_result_and_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -293,6 +330,68 @@ class DesktopTests(unittest.TestCase):
                 tunnel.close()
             self.assertIsNone(tunnel.endpoint)
             self.assertEqual(shutdown.call_args.args[0], helpers["localhost.run"])
+
+    def test_cloudflare_takes_over_only_after_the_new_address_is_published(self):
+        from internet_tunnel import LOCALHOST_URL
+
+        bridge_url = "https://bridge.app.lhr.life"
+        cloud_url = "https://primary.trycloudflare.com"
+        self.assertIsNotNone(LOCALHOST_URL.fullmatch(bridge_url))
+        bridge, cloud = Mock(), Mock()
+        bridge.poll.return_value = cloud.poll.return_value = None
+        allow_cloud = threading.Event()
+        allow_publish = threading.Event()
+        failed_publish = threading.Event()
+        retired = threading.Event()
+        announcements = []
+
+        def start(command, *, stdout, **_kwargs):
+            use_cloud = command[0] == "Cloudflare"
+            stdout.write(((cloud_url if use_cloud else bridge_url) + "\n").encode())
+            stdout.flush()
+            return cloud if use_cloud else bridge
+
+        def publish(url):
+            if url == cloud_url and not allow_publish.is_set():
+                failed_publish.set()
+                raise OSError("address service temporarily unavailable")
+            announcements.append(url)
+
+        def stop(child, **_kwargs):
+            child.poll.return_value = 0
+            if child is bridge:
+                if not tunnel.stop.is_set():
+                    self.assertIn(cloud_url, announcements)
+                retired.set()
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"TRIALFLEET_TUNNEL_URL": "", "TRIALFLEET_TUNNEL_TOKEN": ""}), \
+             patch("internet_tunnel.installed_helper", return_value="Cloudflare"), \
+             patch("internet_tunnel.localhost_command", return_value=["localhost.run"]), \
+             patch("internet_tunnel.spawn_child", side_effect=start), \
+             patch("internet_tunnel.ready", side_effect=lambda url: url == bridge_url or allow_cloud.is_set()), \
+             patch("internet_tunnel.stop_child", side_effect=stop):
+            publisher = Mock()
+            publisher.publish.side_effect = publish
+            tunnel = InternetTunnel(8765, Path(directory), publisher)
+            try:
+                until = time.monotonic() + 5
+                while bridge_url not in announcements and time.monotonic() < until:
+                    time.sleep(.025)
+                self.assertEqual(tunnel.endpoint, bridge_url)
+                self.assertIn(bridge_url, announcements)
+                allow_cloud.set()
+                self.assertTrue(failed_publish.wait(5))
+                self.assertEqual(tunnel.endpoint, bridge_url)
+                self.assertFalse(retired.is_set())
+                allow_publish.set()
+                self.assertTrue(retired.wait(8))
+                self.assertEqual(tunnel.provider, "Cloudflare")
+                self.assertEqual(tunnel.endpoint, cloud_url)
+                self.assertEqual(announcements[-1], cloud_url)
+            finally:
+                tunnel.close()
+                tunnel.thread.join(6)
 
     def test_tunnel_close_does_not_start_a_provider_still_preparing(self):
         release = threading.Event()
