@@ -1,6 +1,7 @@
 {
   "adapter": "ppa",
-  "argv": ["python3", "/absolute/path/to/TrialFleet/examples/vlsi-ppa/evaluator.py"],
+  "argv": ["python3", "/absolute/path/to/evaluator.py"],
+  "preflight": ["check-config"],
   "env": {
     "AGENT_PPA_REPO": "/absolute/path/to/Systolic-Convolution-Accelerator"
   },

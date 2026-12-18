@@ -1,7 +1,8 @@
 {
   "adapter": "ppa",
   "wsl_distribution": "Ubuntu",
-  "argv": ["python3", "/absolute/linux/path/to/TrialFleet/examples/vlsi-ppa/evaluator.py"],
+  "argv": ["python3", "/absolute/linux/path/to/evaluator.py"],
+  "preflight": ["check-config"],
   "env": {
     "AGENT_PPA_REPO": "/absolute/linux/path/to/Systolic-Convolution-Accelerator"
   },

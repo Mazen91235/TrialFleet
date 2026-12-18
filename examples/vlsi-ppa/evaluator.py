@@ -13,9 +13,17 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from worker import read, write
-from desktop_runtime import FROZEN
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write(path, value):
+    pending = path.with_suffix(".tmp")
+    with pending.open("w", encoding="utf-8") as file:
+        json.dump(value, file, allow_nan=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    pending.replace(path)
 
 PDK_REVISION = "8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
 SOURCE = ("rtl", "config", "model", "scripts", "tb", "tests", "run.py", "collect.py", "results.csv")
@@ -100,7 +108,7 @@ def tools():
 
 
 def course_python():
-    python = shutil.which("python3") if FROZEN else sys.executable
+    python = shutil.which("python3") if getattr(sys, "frozen", False) else sys.executable
     if not python:
         raise EnvironmentError("Install Python 3 on the Linux PPA worker")
     return python
@@ -289,6 +297,14 @@ def ppa(request, folder):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["check-config"]:
+        try:
+            repo, root, _, _, _ = tools()
+            git(repo, "rev-parse", "--verify", "HEAD", stdout=subprocess.DEVNULL)
+        except (EnvironmentError, OSError, subprocess.SubprocessError) as exc:
+            raise SystemExit(str(exc)) from None
+        print(f"Evaluator, accelerator checkout and toolchain passed the check ({root}).", flush=True)
+        return
     if len(argv) == 1:
         argv = ["ppa", *argv]
     mode, argument = argv[:2]

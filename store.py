@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS campaign_databases (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS trials (
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, params TEXT NOT NULL,
     phase TEXT NOT NULL, status TEXT NOT NULL, metrics TEXT, result TEXT);
+CREATE TABLE IF NOT EXISTS trial_repeats (
+    trial INTEGER PRIMARY KEY REFERENCES trials(id), source INTEGER NOT NULL REFERENCES trials(id));
 CREATE TABLE IF NOT EXISTS qualifications (
     trial INTEGER PRIMARY KEY REFERENCES trials(id),
     device TEXT NOT NULL REFERENCES devices(id), baseline TEXT NOT NULL DEFAULT '');
@@ -51,7 +53,8 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 RUNTIME_KEYS = frozenset({"score_label", "score_metric", "baseline_metrics", "log_limit_mb", "ordered_sweep"})
-LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned", "superseded"}
+LATE_ATTEMPT_STATES = {"expired", "revoked", "pruned", "superseded", "stopped"}
+REPEATABLE_TRIAL_STATES = {"passed", "failed", "interrupted", "cancelled"}
 WAITING_FOR_WORKER = "awaiting worker"
 
 
@@ -293,7 +296,8 @@ class Store:
         trial, lease = attempt["trial"], attempt["id"]
         db.execute(f"UPDATE {schema}.attempts SET status=?, ended=?, result=? WHERE id=?",
                    (status, self.clock(), encode(result), lease))
-        count = db.execute(f"SELECT count(*) FROM {schema}.attempts WHERE trial=?", (trial,)).fetchone()[0]
+        count = db.execute(f"SELECT count(*) FROM {schema}.attempts WHERE trial=? AND status<>'environment'",
+                           (trial,)).fetchone()[0]
         is_qualification = db.execute(f"SELECT 1 FROM {schema}.qualifications WHERE trial=?", (trial,)).fetchone()
         trial_status = "queued" if retry and not is_qualification and count < self.campaign.get("attempts", 4) else "failed"
         db.execute(f"UPDATE {schema}.trials SET status=?, result=? WHERE id=?", (trial_status, encode(result), trial))
@@ -328,6 +332,51 @@ class Store:
             self.close_attempt(db, "main", row, "expired",
                                {"reason": "Operator requeued the attempt while awaiting its worker"}, retry=True)
             return db.execute("SELECT status FROM main.trials WHERE id=?", (row["trial"],)).fetchone()[0]
+
+    def manage_trial(self, trial, action):
+        with self.transaction() as db:
+            self.expire(db)
+            row = db.execute("SELECT * FROM main.trials WHERE id=? AND phase<>'qualify'", (trial,)).fetchone()
+            if not row:
+                raise ValueError("Select an allocated optimization trial.")
+            if action == "repeat" and row["status"] in REPEATABLE_TRIAL_STATES:
+                if db.execute("""SELECT 1 FROM trials WHERE params=? AND phase=? AND status IN ('queued','running')""",
+                              (row["params"], row["phase"])).fetchone():
+                    raise ValueError("These parameters are already queued or running in this phase.")
+                cursor = db.execute("INSERT INTO trials(key,params,phase,status) VALUES (?,?,?,'queued')",
+                                    ("repeat:" + secrets.token_hex(16), row["params"], row["phase"]))
+                db.execute("INSERT INTO trial_repeats VALUES (?,?)", (cursor.lastrowid, trial))
+                return cursor.lastrowid
+            if action == "interrupt" and row["status"] == "running":
+                active = db.execute("SELECT * FROM attempts WHERE trial=? AND status='running'", (trial,)).fetchone()
+                if not active:
+                    raise ValueError("This trial no longer has an active attempt.")
+                reason = {"reason": "Interrupted by the operator"}
+                self.close_attempt(db, "main", active, "stopped", reason)
+                db.execute("UPDATE trials SET status='interrupted' WHERE id=?", (trial,))
+                return trial
+            if action == "cancel" and row["status"] == "queued":
+                db.execute("UPDATE trials SET status='cancelled', result=? WHERE id=?",
+                           (encode({"reason": "Skipped by the operator"}), trial))
+                return trial
+            raise ValueError(f"This {row['status']} trial cannot be changed by that action.")
+
+    def cancel_seed(self, index):
+        seeds = self.campaign.get("seeds", [])
+        if not 0 <= index < len(seeds):
+            raise ValueError("Unknown planned seed.")
+        phase = "screen" if self.campaign.get("screen") else "verify"
+        seed = seeds[index]
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM trials WHERE params=? AND phase=?", (encode(seed), phase)).fetchone():
+                raise ValueError("This seed is already allocated. Select its trial instead.")
+            count = db.execute("""SELECT count(*) FROM trials t LEFT JOIN trial_repeats r ON r.trial=t.id
+                                  WHERE t.phase<>'qualify' AND r.trial IS NULL""").fetchone()[0]
+            if count >= self.campaign["budget"]:
+                raise ValueError("Every trial in this campaign budget is already allocated.")
+            return db.execute("""INSERT INTO trials(key,params,phase,status,result) VALUES (?,?,?,'cancelled',?)""",
+                              (fingerprint([seed, phase]), encode(seed), phase,
+                               encode({"reason": "Planned seed skipped by the operator"}))).lastrowid
 
     def display_status(self, attempt, phase, now):
         if (self.hold_expired and phase != "qualify" and attempt["status"] == "running"
@@ -424,7 +473,7 @@ class Store:
 
     def delete_device_evidence(self, db, schema, device):
         # Keep campaign candidates and attempts made by the other devices.
-        affected = db.execute(f"""SELECT t.id, t.result,
+        affected = db.execute(f"""SELECT t.id, t.status, t.result,
                                   (SELECT a.device FROM {schema}.attempts a WHERE a.trial=t.id
                                    ORDER BY a.rowid DESC LIMIT 1) AS latest_device,
                                   EXISTS (SELECT 1 FROM {schema}.attempts a
@@ -450,6 +499,8 @@ class Store:
         limit = int(limit[0]) if limit else 4
         for row in affected:
             trial = row["id"]
+            if row["status"] in {"cancelled", "interrupted"}:
+                continue
             if row["latest_device"] != device and not row["owns_result"] and trial not in pruned:
                 continue
             remaining = db.execute(f"""SELECT status,result FROM {schema}.attempts WHERE trial=?
@@ -464,7 +515,7 @@ class Store:
                 status = "running"
             elif (not latest or trial in pruned or
                   (latest["status"] in {"expired", "revoked", "oom", "interrupted", "environment"}
-                   and len(remaining) < limit)):
+                   and sum(item['status'] != 'environment' for item in remaining) < limit)):
                 status, result = "queued", None
             else:
                 status = "failed"
@@ -563,6 +614,20 @@ class Store:
             if eligible:
                 trial = eligible[0]
             else:
+                # Explicit reruns get fresh attempts without spending another search-budget slot.
+                # A successful rerun supplies evidence for the original candidate.
+                if any(trial["retry_of"] for trial in trials):
+                    originals = {(encode(trial["params"]), trial["phase"]): trial for trial in trials
+                                 if trial["retry_of"] is None}
+                    for repeat in trials:
+                        if repeat["retry_of"] is None or repeat["status"] != "passed":
+                            continue
+                        key = (encode(repeat["params"]), repeat["phase"])
+                        original = originals[key]
+                        if original["status"] != "passed" or (
+                                score(self.campaign, repeat["metrics"]) < score(self.campaign, original["metrics"])):
+                            originals[key] = dict(original, status="passed", metrics=repeat["metrics"])
+                    trials = list(originals.values())
                 proposal = self.proposal(trials, now)
                 if not proposal:
                     return reply
@@ -797,7 +862,9 @@ class Store:
             return {"accepted": True, "status": status}
 
     def read_trials(self, db, include_qualifications=True, schema="main"):
-        rows = db.execute(f"SELECT * FROM {schema}.trials WHERE (? OR phase<>'qualify') ORDER BY id",
+        rows = db.execute(f"""SELECT t.*,r.source AS retry_of FROM {schema}.trials t
+                             LEFT JOIN {schema}.trial_repeats r ON r.trial=t.id
+                             WHERE (? OR t.phase<>'qualify') ORDER BY t.id""",
                           (include_qualifications,)).fetchall()
         return [dict(row, id=self.trial_id(schema, row["id"]), params=json.loads(row["params"]),
                      metrics=json.loads(row["metrics"] or "{}")) for row in rows]

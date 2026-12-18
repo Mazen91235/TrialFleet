@@ -60,6 +60,60 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIsNone(self.offer())
         self.assertIsNone(self.offer(health={**HEALTH, "memory_free_mb": 0}))
 
+    def test_repeat_keeps_failed_and_best_evidence_with_a_new_attempt(self):
+        self.campaign["budget"] = 1
+        failed = self.offer()
+        old_log = b"ModuleNotFoundError: fixture"
+        self.store.upload(self.first, failed["lease"], "log", 0, old_log)
+        self.store.finish(self.first, failed["lease"], {"status": "failed", "reason": "bad evaluator"})
+        copy = self.store.manage_trial(failed["id"], "repeat")
+        with self.assertRaisesRegex(ValueError, "already queued"):
+            self.store.manage_trial(failed["id"], "repeat")
+        retry = self.offer(self.second)
+        self.assertEqual((retry["id"], retry["params"]), (copy, failed["params"]))
+        self.assertNotEqual(retry["lease"], failed["lease"])
+        self.assertEqual(self.store.outcome(retry["lease"])["log_bytes"], 0)
+        original = io.BytesIO()
+        self.store.evidence(failed["lease"], "log", original)
+        self.assertEqual(original.getvalue(), old_log)
+        self.store.finish(self.second, retry["lease"], self.result(retry, self.second))
+        self.assertEqual(self.store.outcome(failed["lease"])["status"], "failed")
+        passing_copy = self.store.manage_trial(copy, "repeat")
+        self.store.manage_trial(passing_copy, "cancel")
+        self.assertEqual(self.store.snapshot()[3]["attempt"], retry["lease"])
+        self.assertIsNone(self.offer())
+
+    def test_operator_interrupt_and_skip_survive_late_report_and_restart(self):
+        self.campaign["budget"] = 2
+        self.store = Store(self.root / "managed.sqlite", self.campaign, lambda: self.now)
+        self.first, _ = self.store.enroll("first")
+        self.store.setting("paused", False)
+        seeds = self.campaign["seeds"]
+        skipped = self.store.cancel_seed(1)
+        active = self.offer()
+        self.assertEqual(active["params"], seeds[0])
+        self.store.manage_trial(active["id"], "interrupt")
+        next_poll = self.store.poll(self.first, HEALTH, [active["lease"]])
+        self.assertEqual(next_poll["cancel"], [active["lease"]])
+        late = self.store.finish(self.first, active["lease"], self.result(active))
+        self.assertFalse(late["accepted"])
+        self.assertTrue(late["evidence_received"])
+        reopened = Store(self.store.path, self.campaign, lambda: self.now)
+        trials, _, attempts, best = reopened.snapshot()
+        self.assertEqual({t["id"]: t["status"] for t in trials},
+                         {skipped: "cancelled", active["id"]: "interrupted"})
+        self.assertEqual(attempts[0]["status"], "stopped")
+        self.assertIsNone(best)
+
+    def test_environment_does_not_consume_last_attempt(self):
+        self.campaign["attempts"] = 1
+        first = self.offer()
+        self.store.finish(self.first, first["lease"], {"status": "environment", "reason": "missing dependency"})
+        retry = self.offer(self.second)
+        self.assertEqual(retry["id"], first["id"])
+        self.store.finish(self.second, retry["lease"], self.result(retry, self.second))
+        self.assertEqual(self.store.snapshot()[3]["attempt"], retry["lease"])
+
     def test_expiration_reassignment_and_late_evidence(self):
         old = self.offer()
         self.now += 21

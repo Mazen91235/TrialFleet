@@ -24,7 +24,7 @@ from internet_tunnel import InternetTunnel
 from runtime_config import validate_timing
 from join import make_code, read_code, self_signed_pem, worker_endpoint
 from search import baseline_score, fingerprint, frontier, load_campaign, score, vector
-from store import Store, WAITING_FOR_WORKER
+from store import REPEATABLE_TRIAL_STATES, Store, WAITING_FOR_WORKER
 from worker import locked
 
 ROOT = Path(__file__).resolve().parent
@@ -184,7 +184,9 @@ def desktop(store, args, coordinator, errors, tunnel=None):
 
     history = tab("Trials and attempts")
     pool = tab("Trial pool")
-    pool_view = table(pool, [("Trial", 80), ("Phase", 100), ("State", 100), ("Parameters", 240), ("Reason", 410)])
+    pool_tools = ttk.Frame(pool)
+    pool_tools.pack(fill="x", pady=(0, 8))
+    pool_view = table(pool, [("Trial", 120), ("Phase", 80), ("State", 120), ("Parameters", 230), ("Reason", 370)])
     devices = tab("Devices")
     pareto = tab("Trade-offs")
     tools = ttk.Frame(history)
@@ -584,6 +586,59 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         held = model["attempts"].get(selected(history_view), {}).get("status") == WAITING_FOR_WORKER
         retry_button.configure(state="normal" if held else "disabled")
 
+    def pool_selection():
+        item = selected(pool_view)
+        return item, model["trials"].get(int(item)) if item and item.isdecimal() else None
+
+    def update_pool_actions(_event=None):
+        item, trial = pool_selection()
+        status = trial["status"] if trial else None
+        repeat_trial.configure(state="normal" if status in REPEATABLE_TRIAL_STATES else "disabled")
+        interrupt_trial.configure(state="normal" if status == "running" else "disabled")
+        skip_trial.configure(state="normal" if status == "queued" or (item and item.startswith("seed-"))
+                             else "disabled")
+
+    def manage_pool(action):
+        item, trial = pool_selection()
+        if not item:
+            return
+        title, question = {
+            "interrupt": ("Interrupt trial", "Stop the active attempt? Its saved logs stay in history."),
+            "repeat": ("Run again", "Queue a fresh trial with these parameters? Its previous attempts stay in history."),
+            "cancel": ("Skip trial", "Cancel this entry so it will not be dispatched?"),
+        }[action]
+        if not messagebox.askyesno(title, question, parent=window, default="no"):
+            return
+        try:
+            if trial:
+                changed = store.manage_trial(trial["id"], action)
+            elif action == "cancel" and item.startswith("seed-"):
+                changed = store.cancel_seed(int(item.removeprefix("seed-")) - 1)
+            else:
+                return
+        except (ValueError, OSError) as exc:
+            set_status(str(exc))
+        else:
+            verb = {"repeat": "queued with a fresh log", "interrupt": "interrupted", "cancel": "skipped"}[action]
+            set_status(f"Trial {changed} {verb}.")
+        refresh(reschedule=False)
+
+    def open_pool_attempt(_event=None):
+        _, trial = pool_selection()
+        if trial:
+            attempt = next((row["id"] for row in model["attempts"].values() if row["trial"] == trial["id"]), None)
+            if attempt:
+                show_attempt(lease=attempt)
+
+    repeat_trial = ttk.Button(pool_tools, text="Run again", command=lambda: manage_pool("repeat"), state="disabled")
+    interrupt_trial = ttk.Button(pool_tools, text="Interrupt trial", command=lambda: manage_pool("interrupt"),
+                                 state="disabled")
+    skip_trial = ttk.Button(pool_tools, text="Skip trial", command=lambda: manage_pool("cancel"), state="disabled")
+    for button in (repeat_trial, interrupt_trial, skip_trial):
+        button.pack(side="left", padx=(0, 6))
+    pool_view.bind("<<TreeviewSelect>>", update_pool_actions)
+    pool_view.bind("<Double-1>", open_pool_attempt)
+
     ttk.Button(tools, text="View attempt and logs", command=show_attempt).pack(side="left")
     ttk.Button(tools, text="Export history CSV", command=export_csv).pack(side="left", padx=6)
     ttk.Button(tools, text="Export selected", command=lambda: export_result(selected(history_view))).pack(side="left")
@@ -658,8 +713,11 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             note += f" • {qualified} verified workers"
         if waiting:
             note += f" • {len(waiting)} awaiting worker recovery"
-        progress.set(f"{counts.total()}/{budget} trials allocated • {running} running • {queued} queued"
-                     f" • {counts['passed']} passed • {counts['failed']} failed{note}")
+        repeats = sum(row.get("retry_of") is not None for row in trials if row["phase"] != "qualify")
+        manual_note = f" (+{repeats} manual)" if repeats else ""
+        progress.set(f"{counts.total() - repeats}/{budget} allocated{manual_note} • {running} running • {queued} queued"
+                     f" • {counts['passed']} passed • {counts['failed']} failed"
+                     f" • {counts['interrupted'] + counts['cancelled']} stopped{note}")
 
         def display_health(row):
             health = row["health"]
@@ -695,9 +753,10 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         planned = {}
         for row in trials:
             reason = json.loads(row.get("result") or "{}").get("reason", "")
-            if row["phase"] != "qualify" and (row["status"] in ("queued", "running") or reason.startswith("Pruned")):
+            if row["phase"] != "qualify":
                 trial_status = WAITING_FOR_WORKER if row["id"] in waiting else row["status"]
-                planned[str(row["id"])] = (row["id"], row["phase"], trial_status,
+                label = f"{row['id']} (retry of {row['retry_of']})" if row.get("retry_of") else row["id"]
+                planned[str(row["id"])] = (label, row["phase"], trial_status,
                                            json.dumps(row["params"], sort_keys=True), reason)
         known = {json.dumps(row["params"], sort_keys=True) for row in trials if row["phase"] != "qualify"}
         for index, seed in enumerate(store.campaign.get("seeds", []), 1):
@@ -705,6 +764,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             if params not in known:
                 planned[f"seed-{index}"] = ("—", "—", "Planned seed", params, "")
         sync(pool_view, planned)
+        update_pool_actions()
 
         def attempt_values(row):
             trial = model["trials"][row["trial"]]

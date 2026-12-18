@@ -1,6 +1,6 @@
 Set up this machine as a worker for our team's Systolic Convolution Accelerator PPA campaign. Do the setup and short checks yourself in the current environment. Reuse working installations. Ask the machine owner only for access, approval, or information you cannot discover locally.
 
-If the desktop package is available, select Custom and use examples/vlsi-ppa/worker.json. Configure local evaluator and checkout paths. On Windows set wsl_distribution to the exact installed Ubuntu distro and use Linux paths. Preserve the existing join credential and worker spool.
+If the desktop package is available, select Custom and use worker.json on Linux or worker-wsl.json on Windows with WSL. The updated evaluator.py is standalone and may be copied to any directory. Set its absolute path in argv, point AGENT_PPA_REPO at the local accelerator clone, and keep the template preflight argument check-config. On Windows set wsl_distribution to the exact installed Ubuntu distro and use Linux paths. Fix any startup check errors shown in Connection log. Preserve the existing join credential and worker spool.
 
 Project and scope
 
@@ -42,7 +42,7 @@ The team coordinator chooses configurations and sends trial leases. This machine
 
    Start the real worker once the coordinator is ready to receive it. Substitute actual paths and the approved endpoint. Use one slot and up to four threads unless the team assigns a different limit:
 
-     .venv/bin/python worker.py --endpoint <team endpoint> --credential-file <private token file> --state <persistent worker state directory> --slots 1 --threads 4 --adapter-name ppa --adapter-command python3 /absolute/path/to/TrialFleet/examples/vlsi-ppa/evaluator.py
+     .venv/bin/python worker.py --endpoint <team endpoint> --credential-file <private token file> --state <persistent worker state directory> --slots 1 --threads 4 --adapter-name ppa --preflight-json '["check-config"]' --adapter-command python3 /absolute/path/to/evaluator.py
 
    For an isolated mock campaign, use --adapter mock and that campaign's own credential and state. If keeping the worker alive beyond this session, use an approved persistent terminal or existing process supervisor. Preserve required environment variables and use absolute paths. Use one running worker per credential and state directory.
 

@@ -20,7 +20,7 @@ from protocol import Client
 from runtime_config import DEFAULT_TIMING, validate_timing
 from legacy_workloads import LEGACY_ADAPTER, LEGACY_EVIDENCE
 from telemetry import Sampler
-from desktop_runtime import FROZEN, SleepGuard
+from desktop_runtime import FROZEN, SleepGuard, hidden_window, restore_linux_library_path
 
 ROOT = Path(__file__).resolve().parent
 BACKOFF = tuple(DEFAULT_TIMING["backoff_seconds"])
@@ -94,17 +94,25 @@ def execute(folder, command):
         time.sleep(0.05)
     else:
         return 125
-    env = None
-    if FROZEN and Path(command[0]).resolve() != Path(sys.executable).resolve():
-        env = dict(os.environ)
+    with external_environment(command) as env:
+        return subprocess.call([*command, str(folder / "request.json")], cwd=folder, env=env)
+
+
+@contextlib.contextmanager
+def external_environment(command):
+    if not FROZEN or Path(command[0]).resolve() == Path(sys.executable).resolve():
+        yield None
+        return
+    env = dict(os.environ)
+    if os.name == "nt":
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    elif sys.platform.startswith("linux"):
+        restore_linux_library_path(env)
+    try:
+        yield env
+    finally:
         if os.name == "nt":
-            ctypes.windll.kernel32.SetDllDirectoryW(None)
-        elif sys.platform.startswith("linux"):
-            original = env.pop("LD_LIBRARY_PATH_ORIG", None)
-            env.pop("LD_LIBRARY_PATH", None)
-            if original:
-                env["LD_LIBRARY_PATH"] = original
-    return subprocess.call([*command, str(folder / "request.json")], cwd=folder, env=env)
+            ctypes.windll.kernel32.SetDllDirectoryW(str(sys._MEIPASS))
 
 
 @contextlib.contextmanager
@@ -417,8 +425,15 @@ class Worker:
                 del self.jobs[lease]
                 self.gpu_jobs.pop(lease, None)
                 if not (folder / "result.json").exists():
-                    write(folder / "result.json", {"status": "interrupted",
-                          "reason": f"Evaluator exited {code} without a result"})
+                    status = "interrupted"
+                    reason = f"Evaluator exited {code} without a result"
+                    with contextlib.suppress(OSError):
+                        with (folder / "output.log").open("rb") as log:
+                            log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+                            output = log.read().decode("utf-8", errors="replace")
+                        if code and (dependency := re.search(r"(?m)^(?:ModuleNotFoundError|ImportError): .+$", output)):
+                            status, reason = "environment", dependency.group(0)
+                    write(folder / "result.json", {"status": status, "reason": reason})
             elif time.monotonic() >= deadline:
                 self.interrupt(lease, "timeout", "Trial exceeded its duration budget")
 
@@ -558,6 +573,7 @@ def main(argv=None):
     parser.add_argument("--adapter-command", nargs=argparse.REMAINDER,
                         help="Trusted evaluator argv on this worker, including flags. Put this option last.")
     parser.add_argument("--adapter-name", help="Name advertised for --adapter-command")
+    parser.add_argument("--preflight-json", default="[]", help="Arguments to check the evaluator before connecting")
     parser.add_argument("--cleanup-json", default="[]", help="JSON list of disposable trial-relative paths or globs")
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--threads", type=int, default=4)
@@ -566,6 +582,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.slots < 1 or args.threads < 1 or bool(args.adapter_command) != bool(args.adapter_name):
         parser.error("Provide positive threads/slots and both custom adapter arguments together")
+    try:
+        preflight = json.loads(args.preflight_json)
+        if not isinstance(preflight, list) or any(not isinstance(arg, str) or not arg for arg in preflight):
+            raise ValueError()
+    except ValueError:
+        parser.error("Preflight arguments must be a JSON list of nonempty strings")
     try:
         cleanup = json.loads(args.cleanup_json)
         if not isinstance(cleanup, list) or any(not isinstance(pattern, str) or not pattern
@@ -589,6 +611,20 @@ def main(argv=None):
             parser.error(f"Install the cryptography dependency in the Worker Python environment: {exc}")
         if args.ca or args.windows_python or args.windows_relay:
             parser.error("Internet address discovery requires public HTTPS and the default certificate store.")
+    if args.adapter_command:
+        from worker_preflight import check_evaluator
+
+        try:
+            with external_environment(command) as env:
+                check_evaluator(command, preflight, env, hidden_window())
+        except (OSError, ValueError) as exc:
+            message = f"Evaluator setup failed. {exc}"
+            print(message, file=sys.stderr, flush=True)
+            if args.status_file:
+                args.status_file.parent.mkdir(parents=True, exist_ok=True)
+                write(args.status_file, {"state": "Evaluator setup failed", "error": message})
+            raise SystemExit(2) from None
+        print("Evaluator configuration check passed.", flush=True)
     worker = Worker(Client(args.endpoint, args.credential_file.read_text().strip(), args.ca,
                            args.windows_python, args.windows_relay),
                     args.state, {args.adapter_name or args.adapter: command},

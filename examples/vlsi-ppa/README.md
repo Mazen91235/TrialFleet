@@ -6,7 +6,9 @@ Use the [clock-probe campaign](../../campaigns/ppa-clock-probe.json), the [17 ns
 
 ### Worker JSON in practice
 
-Both worker files are templates. Fill in two things: the evaluator path (`.../Agent/examples/vlsi-ppa/evaluator.py`) and `AGENT_PPA_REPO`, the accelerator clone. In [worker-wsl.json](worker-wsl.json), also set `wsl_distribution` to the exact name `wsl -l` shows. The Worker starts the evaluator through a WSL login shell, so a multi-user Nix install is already on `PATH`. With a standard course install that is all you need. Preflight passed with only those two settings on a Windows + WSL machine.
+Copy `evaluator.py` and the appropriate Worker JSON to any local directory. The evaluator is standalone and uses standard Python modules. Set the absolute evaluator path in `argv` and set `AGENT_PPA_REPO` to the local accelerator clone. In [worker-wsl.json](worker-wsl.json), use Linux paths and set `wsl_distribution` to the exact name shown by `wsl -l -v`. The Worker starts the evaluator through a WSL login shell, so a multi-user Nix installation can be on `PATH`.
+
+Both templates run `evaluator.py check-config` before the Worker connects. This checks the accelerator checkout, Python entry point, LibreLane, Icarus/VVP and the pinned PDK. If the tools are installed elsewhere, configure `AGENT_PDK_ROOT`, `LIBRELANE_SHELL`, `IVERILOG` or `VVP` as needed. Use **Connection log** for startup errors. The pinned-revision check below is useful before a specific campaign starts.
 
 Add these to `env` only if your install differs:
 

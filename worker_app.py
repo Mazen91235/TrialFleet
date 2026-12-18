@@ -101,6 +101,9 @@ def launch_worker(values, home, session):
         if not isinstance(variables, dict) or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
                                                   or not isinstance(value, str) for key, value in variables.items()):
             raise ValueError("The evaluator env must map environment variable names to strings.")
+        preflight = custom.get("preflight", [])
+        if not isinstance(preflight, list) or any(not isinstance(arg, str) or not arg for arg in preflight):
+            raise ValueError("Evaluator preflight must be a list of command arguments.")
         cleanup = custom.get("cleanup", [])
         if not isinstance(cleanup, list) or not all(isinstance(path, str) for path in cleanup):
             raise ValueError("Evaluator cleanup must be a list of trial-relative paths or patterns.")
@@ -159,7 +162,8 @@ def launch_worker(values, home, session):
     local_root.mkdir(parents=True, exist_ok=True)
     log = home / f"{filename}.log"
     if custom:
-        command += ["--cleanup-json", json.dumps(cleanup), "--adapter-name", adapter, "--adapter-command", *custom_command]
+        command += ["--cleanup-json", json.dumps(cleanup), "--preflight-json", json.dumps(preflight),
+                    "--adapter-name", adapter, "--adapter-command", *custom_command]
     with log.open("wb", buffering=0) as handle:
         process = spawn_child(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, creationflags=hidden_window())
@@ -458,7 +462,7 @@ def main():
                 parent=window):
             return
         starting = True
-        status.set("Starting worker…")
+        status.set("Checking evaluator before connecting…" if values["mode"] == "Custom" else "Starting worker…")
         start_button.state(["disabled"])
 
         def launch():
@@ -608,14 +612,15 @@ def main():
                 else:
                     history.insert("", index, iid=lease, values=entries)
             if process.poll() is None:
-                mode = data.get("state", "Connecting")
+                mode = data.get("state", "Checking evaluator…" if variables["mode"].get() == "Custom" else "Connecting")
                 if data.get("verified") is True:
                     mode += "  •  Verified"
                 if data.get("retry_at"):
                     mode += f"  •  retry in {max(0, round(data['retry_at'] - time.time()))}s"
                 status.set(mode)
             else:
-                status.set(f"Worker stopped (exit {process.returncode})")
+                status.set("Evaluator setup failed. Open Connection log for details."
+                           if data.get("error") else f"Worker stopped (exit {process.returncode})")
                 start_button.state(["!disabled"])
         if closing and not starting and (not running or running[0].poll() is not None):
             window.destroy()

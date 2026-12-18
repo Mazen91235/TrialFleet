@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -130,6 +131,41 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("DATASET=/home/team/dataset", argv)
             self.assertEqual(argv[-5:], ["--adapter-name", "example", "--adapter-command",
                                           "python3", "/home/team/evaluate.py"])
+
+    def test_custom_worker_rejects_bad_script_before_polling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "worker.log"
+            status = root / "status.json"
+            credential = root / "device.token"
+            credential.write_text("device.token")
+            evaluator = root / "evaluator.py"
+            evaluator.write_text("import fixture_dependency_missing_test\n", encoding="utf-8")
+            command = [sys.executable, str(ROOT / "worker.py"), "--credential-file", str(credential),
+                       "--endpoint", "http://127.0.0.1:1", "--state", directory, "--status-file", str(status),
+                       "--adapter-name", "fixture", "--adapter-command", sys.executable, str(evaluator)]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+            log.write_text(result.stdout + result.stderr, encoding="utf-8")
+            self.assertEqual(result.returncode, 2, log.read_text())
+            self.assertEqual(safe_read(status)["state"], "Evaluator setup failed")
+            self.assertIn("fixture_dependency_missing_test", safe_read(status)["error"])
+            self.assertNotIn("Coordinator unavailable", log.read_text())
+
+    def test_standalone_course_evaluator_has_no_worker_imports(self):
+        from shutil import copy2
+        from worker_preflight import check_evaluator
+
+        with tempfile.TemporaryDirectory() as directory:
+            evaluator = Path(directory) / "evaluator.py"
+            copy2(ROOT / "examples" / "vlsi-ppa" / evaluator.name, evaluator)
+            with patch.dict(os.environ, {"PYTHONPATH": ""}):
+                check_evaluator([sys.executable, str(evaluator)], [])
+                result = subprocess.run([sys.executable, str(evaluator), "check-config"],
+                                        env=dict(os.environ, AGENT_PDK_ROOT=directory),
+                                        capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Use Linux" if os.name == "nt" else "Set AGENT_PDK_ROOT", result.stderr)
+            self.assertNotIn("ModuleNotFoundError", result.stderr)
 
     def test_auto_cleanup_retries_with_saved_receipt_while_offline(self):
         with tempfile.TemporaryDirectory() as directory:

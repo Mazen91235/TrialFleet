@@ -80,4 +80,9 @@ def evaluate(trial: Trial):
 
 
 if __name__ == "__main__":
-    run(evaluate)
+    if sys.argv[1:] == ["check-config"]:
+        import sklearn
+        import torch
+        print(f"Evaluator can import PyTorch {torch.__version__} and scikit-learn {sklearn.__version__}.")
+    else:
+        run(evaluate)
