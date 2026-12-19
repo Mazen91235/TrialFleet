@@ -138,7 +138,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse((current / "_internal" / "obsolete.py").exists())
             ready.touch()
 
-        swap_installation(stage, "worker", launch=started)
+        swap_installation(stage / ".." / stage.name, "worker", launch=started)
         self.assertTrue((stage / "result.json").is_file())
         self.assertEqual((stage / "previous" / "runs" / "abc" / "artifact.tar.gz").read_bytes(), b"saved artifact")
 

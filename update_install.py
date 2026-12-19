@@ -210,6 +210,8 @@ def activate_incoming(incoming, installation, executable):
 
 def restore_worker_files(previous, installation, name):
     """Restore files that were not installed by the previous Worker package."""
+    # The temp directory path can use a Windows short name or a redirected parent.
+    installation = installation.resolve()
     inventory = previous / INSTALL_INVENTORY
     tracked = inventory.is_file()
     if tracked:
