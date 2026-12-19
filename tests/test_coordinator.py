@@ -105,6 +105,28 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(attempts[0]["status"], "stopped")
         self.assertIsNone(best)
 
+    def test_reconnecting_worker_claims_rerun_before_skip_confirmation(self):
+        self.campaign["budget"] = 1
+        self.store = Store(self.root / "reconnect.sqlite", self.campaign, lambda: self.now,
+                           lease_seconds=20, hold_expired=True)
+        self.first, _ = self.store.enroll("first")
+        self.store.setting("paused", False)
+        original = self.offer()
+        self.now += 21
+        self.store.manage_trial(original["id"], "interrupt")
+        retry = self.store.manage_trial(original["id"], "repeat")
+        self.assertIn((retry, "queued"), [(row["id"], row["status"]) for row in self.store.snapshot()[0]])
+
+        poll = self.store.poll(self.first, HEALTH, [original["lease"]])
+        self.assertEqual(poll["cancel"], [original["lease"]])
+        self.assertIsNone(poll["offer"])
+        assigned = self.offer()
+        self.assertEqual(assigned["id"], retry)
+        self.assertNotEqual(assigned["lease"], original["lease"])
+        with self.assertRaisesRegex(ValueError, f"Trial {retry} was already assigned to first"):
+            self.store.manage_trial(retry, "cancel")
+        self.assertEqual(self.store.outcome(assigned["lease"])["status"], "running")
+
     def test_environment_does_not_consume_last_attempt(self):
         self.campaign["attempts"] = 1
         first = self.offer()

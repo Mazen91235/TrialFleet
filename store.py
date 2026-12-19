@@ -355,10 +355,19 @@ class Store:
                 self.close_attempt(db, "main", active, "stopped", reason)
                 db.execute("UPDATE trials SET status='interrupted' WHERE id=?", (trial,))
                 return trial
-            if action == "cancel" and row["status"] == "queued":
-                db.execute("UPDATE trials SET status='cancelled', result=? WHERE id=?",
-                           (encode({"reason": "Skipped by the operator"}), trial))
-                return trial
+            if action == "cancel":
+                if row["status"] == "queued":
+                    db.execute("UPDATE trials SET status='cancelled', result=? WHERE id=?",
+                               (encode({"reason": "Skipped by the operator"}), trial))
+                    return trial
+                if row["status"] == "running":
+                    assigned = db.execute(f"""SELECT d.name FROM main.attempts a
+                        JOIN {self.registry}.devices d ON d.id=a.device
+                        WHERE a.trial=? AND a.status='running'""", (trial,)).fetchone()
+                    worker = f" to {assigned['name']}" if assigned else ""
+                    raise ValueError(f"Trial {trial} was already assigned{worker} before Skip was applied. "
+                                     "Use Interrupt trial to stop the active attempt.")
+                raise ValueError(f"Trial {trial} is already {row['status']}. Skip only applies to queued trials.")
             raise ValueError(f"This {row['status']} trial cannot be changed by that action.")
 
     def cancel_seed(self, index):

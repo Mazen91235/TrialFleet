@@ -607,10 +607,12 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         item, trial = pool_selection()
         if not item:
             return
+        target = f"Trial {trial['id']}" if trial else "this planned seed"
         title, question = {
-            "interrupt": ("Interrupt trial", "Stop the active attempt? Its saved logs stay in history."),
-            "repeat": ("Run again", "Queue a fresh trial with these parameters? Its previous attempts stay in history."),
-            "cancel": ("Skip trial", "Cancel this entry so it will not be dispatched?"),
+            "interrupt": ("Interrupt trial", f"Stop the active attempt for {target}? Its saved logs stay in history."),
+            "repeat": ("Run again", f"Queue a fresh run of {target}? The Coordinator assigns it when an eligible "
+                                    "worker checks in with a free slot. Previous attempts stay in history."),
+            "cancel": ("Skip trial", f"Remove {target} from dispatch? An active attempt must be interrupted separately."),
         }[action]
         if not messagebox.askyesno(title, question, parent=window, default="no"):
             return
@@ -621,12 +623,19 @@ def desktop(store, args, coordinator, errors, tunnel=None):
                 changed = store.cancel_seed(int(item.removeprefix("seed-")) - 1)
             else:
                 return
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            refresh(reschedule=False)
             set_status(str(exc))
-        else:
-            verb = {"repeat": "queued with a fresh log", "interrupt": "interrupted", "cancel": "skipped"}[action]
-            set_status(f"Trial {changed} {verb}.")
+            messagebox.showwarning(title, str(exc), parent=window)
+            return
         refresh(reschedule=False)
+        if action == "repeat":
+            pool_view.selection_set(str(changed))
+            pool_view.see(str(changed))
+            set_status(f"Trial {changed} is a fresh run of {target}. Dispatch assigns it automatically.")
+        else:
+            verb = "interrupted" if action == "interrupt" else "skipped"
+            set_status(f"Trial {changed} {verb}.")
 
     def open_pool_attempt(_event=None):
         _, trial = pool_selection()
