@@ -1,0 +1,62 @@
+name: Transfer validated v0.3.21 installers
+on:
+  push:
+    branches: [release-v0.3.21-proof]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Confirm v0.3.21 is the public release with four installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' | grep -Fx 'v0.3.21'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets | length')" -eq 6
+
+  upgrade:
+    needs: transfer
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: windows-x64
+          - runner: ubuntu-24.04
+            target: linux-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb xauth x11-utils
+      - run: python -m pip install -r requirements.txt
+      - name: Download v0.3.20 installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: gh release download v0.3.20 --pattern "trialfleet-*$TARGET*" --dir .build/previous
+      - name: Verify the live feed and packaged updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..84}; do
+            if curl -fsSL https://github.com/Mazen91235/TrialFleet/releases/latest/download/releases.json | grep -q '"version": "0.3.21"'; then
+              if [ "$RUNNER_OS" = Linux ]; then
+                xvfb-run -a python -u scripts/release-update-smoke.py
+              else
+                python -u scripts/release-update-smoke.py
+              fi
+              exit
+            fi
+            sleep 5
+          done
+          exit 1
