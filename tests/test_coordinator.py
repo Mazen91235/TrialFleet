@@ -57,6 +57,7 @@ class CoordinatorTests(unittest.TestCase):
         with ThreadPoolExecutor(2) as executor:
             results = list(executor.map(self.offer, [self.first, self.second]))
         self.assertNotEqual(results[0]["params"], results[1]["params"])
+        self.assertIsNotNone(self.offer(leases=[results[0]["lease"]]))
         self.assertIsNone(self.offer())
         self.assertIsNone(self.offer(health={**HEALTH, "memory_free_mb": 0}))
 
@@ -137,12 +138,13 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.store.snapshot()[3]["attempt"], retry["lease"])
 
     def test_saved_reports_park_after_switch_and_resume_in_original_database(self):
+        health = {**HEALTH, "limit": 1}
         original = Store(self.root / "original.sqlite", self.campaign, workers_path=self.root / "workers.sqlite")
         next_campaign = Store(self.root / "next.sqlite", self.campaign, workers_path=original.workers_path)
         device, token = original.enroll("worker")
         original.setting("paused", False)
         next_campaign.setting("paused", False)
-        old = original.poll(device, HEALTH, [])["offer"]
+        old = original.poll(device, health, [])["offer"]
         lease = old["lease"]
         root = self.root / "spool"
         folder = root / lease
@@ -165,7 +167,7 @@ class CoordinatorTests(unittest.TestCase):
                     worker.client = Client(f"http://127.0.0.1:{http.server_port}", f"{device}.{token}")
                     pending = list(worker.pending_reports())
                     self.assertEqual(pending, [(folder / "result.json").resolve()])
-                    reply = worker.client.call("poll", health=HEALTH, leases=[lease],
+                    reply = worker.client.call("poll", health=health, leases=[lease],
                                                pending_reports=[lease], saved_tests=[])
                     worker.resume_reports(reply, pending)
                     worker.report_ready()
@@ -210,7 +212,7 @@ class CoordinatorTests(unittest.TestCase):
                 original = self.offer()
                 lease = original["lease"]
                 self.now += 21
-                poll = self.store.poll(self.first, HEALTH, [lease])
+                poll = self.store.poll(self.first, {**HEALTH, "limit": 1}, [lease])
                 self.assertEqual(poll["cancel"], [])
                 self.assertIsNone(poll["offer"])
                 self.assertEqual(self.store.outcome(lease)["status"], "expired")
@@ -228,6 +230,14 @@ class CoordinatorTests(unittest.TestCase):
                     self.assertEqual(self.store.finish(self.second, other_lease, losing),
                                      {"accepted": False, "evidence_received": True, "status": "superseded"})
                     self.assertEqual(self.store.snapshot()[3]["attempt"], lease)
+
+    def test_free_slot_skips_an_expired_trial_still_running_on_that_worker(self):
+        original = self.offer()
+        self.now += 21
+        next_trial = self.offer(leases=[original["lease"]])
+        self.assertIsNotNone(next_trial)
+        self.assertNotEqual(next_trial["id"], original["id"])
+        self.assertEqual(self.offer(self.second)["id"], original["id"])
 
     def test_concurrent_results_for_one_trial_have_one_winner(self):
         original = self.offer()
@@ -332,19 +342,35 @@ class CoordinatorTests(unittest.TestCase):
 
     def test_resources_oom_retries_with_fewer_threads_and_slots_recover(self):
         first = self.offer()
+        second = self.offer(leases=[first["lease"]])
+        self.assertIsNotNone(second)
         self.assertEqual(first["threads"], 4)
+        self.assertIsNone(self.offer(leases=[first["lease"], second["lease"]]))
         self.store.finish(self.first, first["lease"], {"status": "oom"})
+        self.assertIsNone(self.offer(leases=[second["lease"]]))
+        self.store.finish(self.first, second["lease"], self.result(second))
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
         retry = self.offer()
         self.assertEqual(retry["id"], first["id"])
         self.assertEqual(retry["threads"], 2)
-        for trial in [retry, None, None]:
-            candidate = trial or self.offer()
-            self.store.finish(self.first, candidate["lease"], self.result(candidate))
+        self.assertIsNone(self.offer(leases=[retry["lease"]]))
+        self.store.finish(self.first, retry["lease"], self.result(retry))
         machine = next(row for row in self.store.snapshot()[1] if row["id"] == self.first)
         self.assertEqual(machine["slots"], 2)
         first, second = self.offer(), self.offer()
         self.assertNotEqual(first["id"], second["id"])
         self.assertIsNone(self.offer())
+
+    def test_existing_worker_starts_at_cap_and_tracks_limit_changes(self):
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE devices DROP COLUMN slot_limit")
+        self.store = Store(self.store.path, self.campaign, lambda: self.now, lease_seconds=20)
+        first = self.offer()
+        second = self.offer(leases=[first["lease"]])
+        self.assertIsNotNone(second)
+        leases = [first["lease"], second["lease"]]
+        self.assertIsNone(self.offer(leases=leases, health={**HEALTH, "limit": 1}))
+        self.assertIsNotNone(self.offer(leases=leases, health={**HEALTH, "limit": 3}))
 
     def test_environment_failure_and_campaign_identity(self):
         offer = self.offer()

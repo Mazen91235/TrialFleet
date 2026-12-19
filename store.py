@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, secret TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1, seen REAL, health TEXT,
-    slots INTEGER NOT NULL DEFAULT 1, streak INTEGER NOT NULL DEFAULT 0);
+    slots INTEGER NOT NULL DEFAULT 1, streak INTEGER NOT NULL DEFAULT 0, slot_limit INTEGER);
 CREATE TABLE IF NOT EXISTS reconnect_requests (
     device TEXT PRIMARY KEY REFERENCES devices(id));
 CREATE TABLE IF NOT EXISTS campaign_databases (path TEXT PRIMARY KEY);
@@ -111,6 +111,8 @@ class Store:
             for schema in {"main", self.registry}:
                 if "baseline" not in {row["name"] for row in db.execute(f"PRAGMA {schema}.table_info(qualifications)")}:
                     db.execute(f"ALTER TABLE {schema}.qualifications ADD COLUMN baseline TEXT NOT NULL DEFAULT ''")
+                if "slot_limit" not in {row["name"] for row in db.execute(f"PRAGMA {schema}.table_info(devices)")}:
+                    db.execute(f"ALTER TABLE {schema}.devices ADD COLUMN slot_limit INTEGER")
             if self.baseline:
                 db.execute("UPDATE main.qualifications SET baseline=? WHERE baseline=''", (self.baseline,))
                 db.execute(f"INSERT OR IGNORE INTO {self.registry}.qualification_specs VALUES (?,?)",
@@ -149,8 +151,8 @@ class Store:
                                 WHERE a.secret<>'' AND a.secret<>b.secret""").fetchall()
         if conflicts:
             raise ValueError("A legacy credential conflicts with the worker registry")
-        db.execute("""INSERT OR IGNORE INTO workers.devices(id,name,secret,enabled,seen,health,slots,streak)
-                      SELECT id,name,secret,enabled,seen,health,slots,streak FROM main.devices WHERE secret<>''""")
+        db.execute("""INSERT OR IGNORE INTO workers.devices(id,name,secret,enabled,seen,health,slots,slot_limit)
+                      SELECT id,name,secret,enabled,seen,health,slots,slot_limit FROM main.devices WHERE secret<>''""")
         db.execute("""INSERT OR IGNORE INTO workers.reconnect_requests
                       SELECT r.device FROM main.reconnect_requests r JOIN workers.devices d ON r.device=d.id
                       WHERE d.enabled=1""")
@@ -559,7 +561,11 @@ class Store:
             row = db.execute(f"SELECT * FROM {registry}.devices WHERE id=? AND enabled=1", (device,)).fetchone()
             if not row:
                 return {"cancel": leases, "offer": None, "revoked": True}
-            db.execute(f"UPDATE {registry}.devices SET seen=?, health=? WHERE id=?", (now, encode(health), device))
+            limit = max(1, min(32, int(health.get("limit", 1))))
+            previous_limit = row["slot_limit"]
+            slots = limit if previous_limit is None or row["slots"] == previous_limit else min(row["slots"], limit)
+            db.execute(f"UPDATE {registry}.devices SET seen=?, health=?, slots=?, slot_limit=? WHERE id=?",
+                       (now, encode(health), slots, limit, device))
             db.execute(f"DELETE FROM {registry}.reconnect_requests WHERE device=?", (device,))
             qualification = self.latest_qualification(db, device) if self.campaign.get("qualification") else None
             if qualification and qualification["status"] == "failed" and saved_tests:
@@ -587,11 +593,11 @@ class Store:
             for lease in active.keys() & worker_leases:
                 db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
                            (now + self.lease_seconds, lease))
-            continuing = worker_leases & {row["id"] for row in db.execute("""
-                SELECT a.id FROM main.attempts a JOIN main.trials t ON a.trial=t.id
+            continuing = {row["id"]: row["trial"] for row in db.execute("""
+                SELECT a.id,a.trial FROM main.attempts a JOIN main.trials t ON a.trial=t.id
                 WHERE a.device=? AND a.status='expired' AND t.phase<>'qualify'
-                AND t.status IN ('queued', 'running')""", (device,))}
-            cancel = sorted(reported_leases - active.keys() - continuing)
+                AND t.status IN ('queued', 'running')""", (device,)) if row["id"] in worker_leases}
+            cancel = sorted(reported_leases - active.keys() - continuing.keys())
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
             if pending_reports is not None:
                 reply["reportable"] = sorted(reportable)
@@ -605,8 +611,6 @@ class Store:
                     if schema == registry and qualification and item["trial"] == qualification["id"]), None)
             testing = qualification is not None and qualification["status"] == "queued"
             limits_config = self.campaign | spec if testing else self.campaign
-            limits = max(1, min(32, int(health.get("limit", 1))))
-            slots = min(row["slots"], limits)
             if not cancel and saved_tests is not None:
                 for lease in active.keys() - worker_leases - set(saved_tests):
                     schema, attempt = assigned[lease]
@@ -638,7 +642,8 @@ class Store:
                 return reply
             deadline = self.campaign.get("deadline_epoch", float("inf"))
             trials = self.read_trials(db, include_qualifications=False)
-            queue = [trial for trial in trials if trial["status"] == "queued"]
+            continuing_trials = set(continuing.values())
+            queue = [trial for trial in trials if trial["status"] == "queued" and trial["id"] not in continuing_trials]
             eligible = [trial for trial in queue if now + self.duration(trial["phase"]) <= deadline]
             if eligible:
                 trial = eligible[0]
@@ -861,7 +866,8 @@ class Store:
             if status == "failed" and not qualification:
                 self.prune_ordered_sweep(db, row, result)
             if status == "oom":
-                db.execute(f"UPDATE {self.registry}.devices SET slots=max(1, slots/2), streak=0 WHERE id=?", (device,))
+                db.execute(f"UPDATE {self.registry}.devices SET slots=min(slots, ?) WHERE id=?",
+                           (max(1, row["slots"] // 2), device))
             if status == "environment" and not qualification:
                 if self.workers_path:
                     # The new RTL may simply be missing locally. Preserve the worker's global enrollment.
@@ -883,11 +889,9 @@ class Store:
             if row["phase"] == "verify" and (current is None or value < current[0]):
                 db.execute("INSERT INTO best_events(attempt,score,recorded) VALUES (?,?,?)",
                            (lease, value, self.clock()))
-            machine = db.execute(f"SELECT health FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
-            limit = min(32, json.loads(machine[0] or "{}").get("limit", 1))
-            db.execute(f"""UPDATE {self.registry}.devices SET streak=(streak+1)%3,
-                          slots=min(?, slots+CASE WHEN streak=2 THEN 1 ELSE 0 END)
-                          WHERE id=?""", (limit, device))
+            # An older in-flight run assigned before an OOM does not demonstrate recovery.
+            db.execute(f"""UPDATE {self.registry}.devices SET slots=slots+1
+                          WHERE id=? AND slots<slot_limit AND ?<=slots""", (device, row["slots"]))
             return {"accepted": True, "status": status}
 
     def read_trials(self, db, include_qualifications=True, schema="main"):
@@ -903,7 +907,7 @@ class Store:
             self.expire(db)
             registry = self.registry
             devices = [dict(row, health=json.loads(row["health"] or "{}")) for row in db.execute(
-                f"""SELECT d.id,d.name,d.enabled,d.seen,d.health,d.slots,
+                f"""SELECT d.id,d.name,d.enabled,d.seen,d.health,d.slots,d.slot_limit,
                           r.device IS NOT NULL AS reconnect_pending,
                           COALESCE(local.enabled=0,0) AS campaign_blocked
                    FROM {registry}.devices d LEFT JOIN {registry}.reconnect_requests r ON r.device=d.id

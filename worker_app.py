@@ -338,7 +338,7 @@ def main():
     ttk.Label(page, text="Workload").grid(row=4, column=0, sticky="w", pady=5)
     picker = ttk.Combobox(page, values=modes, textvariable=variables["mode"], state="readonly")
     picker.grid(row=4, column=1, sticky="ew", pady=5)
-    add_field(page, 5, "Trials at the same time", variables["slots"])
+    add_field(page, 5, "Maximum simultaneous trials", variables["slots"])
     add_field(page, 6, "Evaluator threads per trial", variables["threads"])
     mode_rows = ttk.Frame(page)
     mode_rows.grid(row=7, column=0, columnspan=3, sticky="ew")

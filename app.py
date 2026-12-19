@@ -200,7 +200,8 @@ def desktop(store, args, coordinator, errors, tunnel=None):
     device_columns = [("Device", 170), ("State", 130)]
     if has_qualification:
         device_columns.append(("Qualification", 150))
-    device_columns.extend([("CPU / logical CPUs", 148), ("RAM", 130), ("Free disk", 110), ("GPU", 200), ("Slots", 70)])
+    device_columns.extend([("CPU / logical CPUs", 148), ("RAM", 130), ("Free disk", 110), ("GPU", 200),
+                           ("Slots / max", 90)])
     device_view = table(devices, device_columns)
     pareto_view = table(pareto, [("Trial", 70), ("Device", 160), ("Objectives", 380), ("Attempt", 160)])
     ttk.Label(outer, textvariable=status, wraplength=1100, padding=(0, 8),
@@ -791,7 +792,7 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             return (*identification, f"{cpu:.0f}% / {health['cpus']}" if cpu is not None else "—",
                     f"{health['memory_free_mb'] / 1024:.1f} GiB free" if health else "—",
                     f"{health['disk_free_mb'] / 1024:.1f} GiB" if health else "—", gpu or "Unavailable",
-                    row["slots"])
+                    f"{row['slots']} / {row['slot_limit']}" if row.get("slot_limit") is not None else "—")
 
         sync(device_view, {row["id"]: display_health(row) for row in machines
                            if bool(row["enabled"]) != show_removed.get()})
@@ -903,7 +904,9 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         Step(section="Workers", title="Your fleet at a glance", before=lambda: notebooks.select(devices),
              target=lambda: device_view, side="above", body=(
             "See each computer's state, CPU usage, logical CPUs visible to the Worker, available memory and disk, "
-            "GPU usage, and how many trials it can run at once.")),
+            "GPU usage, and the currently allowed slots beside the Worker’s configured maximum. "
+            "Workers start at their maximum. An out-of-memory result reduces slots, and a successful run "
+            "at the reduced concurrency restores one slot.")),
         Step(section="Trials", title="Every trial, live", before=lambda: notebooks.select(history),
              target=lambda: history_view, side="above", body=(
             "Each row is one attempt: its trial number, **phase** (worker test, screen, or verify), the device, "

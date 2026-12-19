@@ -84,7 +84,7 @@ def evaluate(trial):
 
 if __name__ == "__main__":
     run(evaluate)</code></pre>
-      <p>CUDA out-of-memory errors are reported as <code>oom</code>, so the worker cuts its slot count and the trial is retried. Missing tools are reported as <code>environment</code>, and the worker is held back without counting against the search. Keep the test set out of the objective: report it as an extra metric, as the PyTorch example does.</p>
+      <p>Workers start at their configured maximum simultaneous trials. An out-of-memory result reduces the allowed slots and retries the trial. A passing run at the reduced concurrency restores one slot up to the configured maximum. Missing tools are reported as <code>environment</code>, and the worker is held back without counting against the search. Keep the test set out of the objective: report it as an extra metric, as the PyTorch example does.</p>
 
       <h2>3 · Register the command on each worker</h2>
 <pre><code>{"adapter": "my-project",
