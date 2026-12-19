@@ -39,6 +39,9 @@ class ReleaseTests(unittest.TestCase):
         (self.installation / "old.txt").write_text("old app")
         (self.installation / "trialfleet-worker.exe").write_bytes(b"old executable")
         (self.installation / "_internal").mkdir()
+        # The shared signed archive fixture uses both launcher names on either test host.
+        (self.installation / INSTALL_INVENTORY).write_text(
+            json.dumps(["trialfleet-worker.exe", "trialfleet-worker", "_internal"]), encoding="utf-8")
         self.site = self.root / "site"
         self.site.mkdir()
         self.user_state = self.root / "workers.sqlite"
