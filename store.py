@@ -190,6 +190,14 @@ class Store:
                        (device, name.strip(), fingerprint(token)))
         return device, token
 
+    def discovery_key_paths(self):
+        if not self.workers_path:
+            return Path(str(self.path.resolve()) + ".discovery.key"), []
+        with self.connect() as db:
+            prior_paths = db.execute("SELECT path FROM workers.campaign_databases ORDER BY path").fetchall()
+        aliases = [Path(row["path"] + ".discovery.key") for row in prior_paths]
+        return Path(str(self.workers_path) + ".discovery.key"), [path for path in aliases if path.is_file()]
+
     def authenticate(self, device, token, enabled=True):
         with self.connect() as db:
             row = db.execute(f"SELECT secret,enabled FROM {self.registry}.devices WHERE id=?", (device,)).fetchone()
@@ -543,7 +551,7 @@ class Store:
         for storage, row in self.active_attempts(db, device=device):
             self.close_attempt(db, storage, row, "revoked", {"reason": reason}, retry=True)
 
-    def poll(self, device, health, leases, saved_tests=None):
+    def poll(self, device, health, leases, saved_tests=None, pending_reports=None):
         now = self.clock()
         registry = self.registry
         with self.transaction() as db:
@@ -564,17 +572,29 @@ class Store:
                     db.execute(f"""UPDATE {registry}.trials SET status='running', result=NULL WHERE id=?""",
                                (qualification["id"],))
                     self.message(db, expired["id"], "Resumed upload of saved worker test.", registry)
+            reported_leases = set(leases)
+            reportable = set()
+            if pending_reports is not None:
+                reported_leases.difference_update(pending_reports)
+                if pending_reports:
+                    for schema in dict.fromkeys(("main", registry)):
+                        reportable.update(item["id"] for item in db.execute(
+                            f"""SELECT id FROM {schema}.attempts WHERE device=?
+                                AND id IN (SELECT value FROM json_each(?))""", (device, encode(pending_reports))))
+            worker_leases = reported_leases | reportable
             assigned = {item["id"]: (schema, item) for schema, item in self.active_attempts(db, device=device)}
             active = {lease: schema for lease, (schema, _) in assigned.items()}
-            for lease in active.keys() & set(leases):
+            for lease in active.keys() & worker_leases:
                 db.execute(f"UPDATE {active[lease]}.attempts SET expires=? WHERE id=?",
                            (now + self.lease_seconds, lease))
-            continuing = set(leases) & {row["id"] for row in db.execute("""
+            continuing = worker_leases & {row["id"] for row in db.execute("""
                 SELECT a.id FROM main.attempts a JOIN main.trials t ON a.trial=t.id
                 WHERE a.device=? AND a.status='expired' AND t.phase<>'qualify'
                 AND t.status IN ('queued', 'running')""", (device,))}
-            cancel = sorted(set(leases) - active.keys() - continuing)
+            cancel = sorted(reported_leases - active.keys() - continuing)
             reply = {"cancel": cancel, "offer": None, "lease_seconds": self.lease_seconds}
+            if pending_reports is not None:
+                reply["reportable"] = sorted(reportable)
             if self.timing:
                 reply["timing"] = self.timing
             spec = self.campaign.get("qualification")
@@ -588,7 +608,7 @@ class Store:
             limits = max(1, min(32, int(health.get("limit", 1))))
             slots = min(row["slots"], limits)
             if not cancel and saved_tests is not None:
-                for lease in active.keys() - set(leases) - set(saved_tests):
+                for lease in active.keys() - worker_leases - set(saved_tests):
                     schema, attempt = assigned[lease]
                     trial = db.execute(f"SELECT id,params,phase FROM {schema}.trials WHERE id=?",
                                        (attempt["trial"],)).fetchone()
@@ -749,7 +769,7 @@ class Store:
             schema = self.attempt_schema(db, lease)
             row = db.execute(f"SELECT * FROM {schema}.attempts WHERE id=? AND device=?", (lease, device)).fetchone()
             if not row:
-                return {"offset": 0, "closed": True}
+                return {"offset": 0, "closed": True, "unavailable": True}
             artifact_cap = 512 if schema == "workers" else self.campaign.get("artifact_limit_mb", 512)
             cap = (artifact_cap if kind == "artifact" else self.campaign.get("log_limit_mb", 512)) * 1024**2
             expected = row[column]

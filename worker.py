@@ -203,6 +203,8 @@ class Worker:
         self.jobs = {}
         self.sampler = Sampler()
         self.reports = {}
+        self.reportable = None
+        self.parked_reports = set()
         self.evidence_chunk_sizes = {}
         self.status_file = status_file
         self.stop_file = stop_file
@@ -230,7 +232,7 @@ class Worker:
         if self.status_file:
             write(self.status_file, {"state": state, "message": message, "retry_at": retry_at,
                                      "updated": time.time(), "health": self.health, "active": list(self.jobs),
-                                     "verified": self.verified})
+                                     "verified": self.verified, "parked_reports": sorted(self.parked_reports)})
 
     def sample_health(self, pids):
         self.health = self.sampler.sample(self.root, pids, list(self.commands), self.limit, self.threads,
@@ -325,6 +327,8 @@ class Worker:
                         return True
                     # A restored Coordinator database can be behind the last local receipt.
                     reply = self.client.chunk(folder.name, kind, offset, b"")
+                    if reply.get("unavailable"):
+                        return False
                     if reply["closed"] or reply["offset"] == offset:
                         return True
                     offset = reply["offset"]
@@ -342,6 +346,8 @@ class Worker:
                             print(f"{kind.capitalize()} upload for {folder.name[:12]} interrupted at {offset} bytes "
                                   f"({type(exc).__name__}); retrying with smaller chunks.", flush=True)
                     raise
+                if reply.get("unavailable"):
+                    return False
                 if self.client.endpoint != endpoint:
                     chunk_size = max_chunk
                 elif reply["offset"] == offset + len(data) and time.monotonic() - start < 2:
@@ -365,6 +371,8 @@ class Worker:
                         return
                 if log_done:
                     reply = self.client.call("finish", lease=folder.name, result=result)
+                    if not (reply.get("accepted") or reply.get("evidence_received")):
+                        return
                     write(folder / "ack.json", reply)
                     for kind in ("log", "artifact"):
                         self.evidence_chunk_sizes.pop((folder.name, kind), None)
@@ -404,7 +412,7 @@ class Worker:
                         or (self.cleanup_thread and self.cleanup_thread.is_alive())):
                     continue
                 target = self.clean_acknowledged
-            elif online:
+            elif online and (folder.name in self.jobs or self.reportable is None or folder.name in self.reportable):
                 # An evaluator may write result.json shortly before exiting. Publish after reaping it.
                 target = self.upload_running if folder.name in self.jobs else self.report
             else:
@@ -414,6 +422,33 @@ class Worker:
                 self.cleanup_thread = thread
             self.reports[folder.name] = thread
             thread.start()
+
+    def pending_reports(self):
+        for file in self.root.glob("*/result.json"):
+            if file.parent.name in self.jobs:
+                continue
+            receipt = file.parent / "ack.json"
+            if not receipt.exists():
+                yield file
+            else:
+                with contextlib.suppress(OSError, ValueError):
+                    if read(receipt) == {"accepted": False}:
+                        yield file
+
+    def resume_reports(self, reply, pending):
+        reportable = reply.get("reportable")
+        self.reportable = None if reportable is None else set(reportable)
+        self.parked_reports = ({file.parent.name for file in pending} - self.reportable
+                               if self.reportable is not None else set())
+        for file in pending:
+            if file.parent.name not in (self.reportable or ()):
+                continue
+            folder = file.parent
+            receipt = folder / "ack.json"
+            if receipt.is_file() and read(receipt) == {"accepted": False}:
+                # Older Workers acknowledged unknown attempts. Retry once the owning database recognizes it.
+                for name in ("log-closed.json", "artifact-closed.json", "ack.json"):
+                    (folder / name).unlink(missing_ok=True)
 
     def saved_tests(self):
         candidates = []
@@ -485,12 +520,13 @@ class Worker:
                             pids = {lease: identity["pid"] for lease, (_, identity, _) in self.jobs.items()}
                             health = self.sample_health(pids)
                             # A finished attempt also needs its lease renewed while its archive uploads.
-                            pending = [file for file in self.root.glob("*/result.json")
-                                       if not (file.parent / "ack.json").exists()]
+                            pending = list(self.pending_reports())
                             health["reporting"] = self.reporting_sizes(pending)
-                            leases = set(pids) | {file.parent.name for file in pending}
+                            reports = [file.parent.name for file in pending]
+                            leases = set(pids) | set(reports)
                             reply = self.client.call("poll", health=health, leases=list(leases),
-                                                     saved_tests=self.saved_tests())
+                                                     saved_tests=self.saved_tests(), pending_reports=reports)
+                            self.resume_reports(reply, pending)
                             if (recovery := reply.get("qualification_lease")) and re.fullmatch(r"[0-9a-f]{32}", recovery):
                                 folder = self.root / recovery
                                 ack = folder / "ack.json"
@@ -569,6 +605,7 @@ class Worker:
         if endpoint == self.client.endpoint:
             return False
         self.client.endpoint = endpoint
+        self.reportable = set()
         self.evidence_chunk_sizes.clear()
         print("Found the Coordinator's updated public address.", flush=True)
         return True

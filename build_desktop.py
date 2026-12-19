@@ -11,6 +11,7 @@ import urllib.parse
 from pathlib import Path
 
 from desktop_updates import VERSION, platform_id, validate_url
+from update_install import INSTALL_INVENTORY
 from legacy_workloads import LEGACY_EVALUATOR
 from release_keys import generate_key_pair, sign_release
 
@@ -62,6 +63,8 @@ def native(feed, public_key=None):
                 shutil.copy2(ROOT / file, source)
             (source / LEGACY_EVALUATOR.parent).mkdir(parents=True)
             shutil.copy2(ROOT / LEGACY_EVALUATOR, source / LEGACY_EVALUATOR)
+            paths = sorted(path.relative_to(bundle).as_posix() for path in bundle.rglob("*"))
+            (bundle / INSTALL_INVENTORY).write_text(json.dumps(paths) + "\n", encoding="utf-8")
         archive = Path(shutil.make_archive(str(destination / f"{name}-{VERSION}-{target}"),
                                           "zip" if os.name == "nt" else "gztar",
                                           root_dir=working, base_dir=name))

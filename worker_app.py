@@ -204,7 +204,7 @@ def local_outcome(result, ack, active):
     return "Late evidence" if ack.get("evidence_received") else "Lease closed"
 
 
-def local_attempt(folder, active):
+def local_attempt(folder, active, parked=False):
     request_path, result_path, receipt_path = (folder / name for name in
                                                ("request.json", "result.json", "ack.json"))
     request = safe_read(request_path)
@@ -223,7 +223,7 @@ def local_attempt(folder, active):
     ended = file_info(result_path)[1] if result else None
     log_size = file_info(folder / "output.log")[0]
     artifact_size, artifact_time = file_info(folder / "artifact.tar.gz")
-    outcome = local_outcome(result, receipt, active)
+    outcome = "Pending original campaign" if parked else local_outcome(result, receipt, active)
     if outcome == "Reporting":
         outcome = reporting_label(evidence_sizes(folder, result), acknowledged_offsets(folder))
     events = [{"at": started, "message": "Attempt assigned"}] if started else []
@@ -246,7 +246,7 @@ def local_attempt(folder, active):
     return data, events
 
 
-def attempt_rows(root, active):
+def attempt_rows(root, active, parked=()):
     rows = []
     for path in root.glob("*/request.json"):
         request = safe_read(path)
@@ -255,7 +255,7 @@ def attempt_rows(root, active):
         lease = path.parent.name
         result = safe_read(path.parent / "result.json")
         ack = safe_read(path.parent / "ack.json")
-        outcome = local_outcome(result, ack, lease in active)
+        outcome = "Pending original campaign" if lease in parked else local_outcome(result, ack, lease in active)
         if outcome == "Reporting":
             outcome = reporting_label(evidence_sizes(path.parent, result), acknowledged_offsets(path.parent))
         rows.append((path, outcome, request, result))
@@ -532,8 +532,8 @@ def main():
         folder = root / lease
 
         def fetch():
-            active = safe_read(root / (session + ".json")).get("active", [])
-            return local_attempt(folder, lease in active)
+            data = safe_read(root / (session + ".json"))
+            return local_attempt(folder, lease in data.get("active", []), lease in data.get("parked_reports", []))
 
         return open_attempt(window, lease, fetch, lambda: tail(folder / "output.log", size=512 * 1024),
                             make_text, status.set, refresh_ms=1500)
@@ -590,7 +590,7 @@ def main():
             if os.name == "nt":
                 sleep_guard.set(active and process.poll() is None)
             health.set(describe_health(data.get("health", {})))
-            rows = attempt_rows(root, active)
+            rows = attempt_rows(root, active, set(data.get("parked_reports", [])))
             process_stats = data.get("health", {}).get("processes", {})
             active_labels = []
             for path, outcome, request, _ in rows:
@@ -721,8 +721,9 @@ def main():
         window.after(100, window.destroy)
     else:
         require_latest(window, "worker", lambda: (variables["state"].get(), variables["credential"].get(),
-                                                  variables["evaluator"].get()),
-                       then=lambda: offer(window, worker_tour))
+                                                  variables["ca"].get(), variables["evaluator"].get()),
+                       then=lambda: offer(window, worker_tour),
+                       can_update=lambda: not starting and (not running or running[0].poll() is not None))
     refresh()
     mark_ready()
     window.mainloop()

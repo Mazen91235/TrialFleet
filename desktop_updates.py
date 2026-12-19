@@ -207,7 +207,7 @@ def install_update(parent, product, result, on_failure=None):
     parent.after(100, finish)
 
 
-def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
+def require_latest(parent, product, data_paths=lambda: (), then=lambda: None, can_update=lambda: True):
     """Check the release feed once at startup; a newer version must be installed before the app is used.
 
     Packaged apps with a feed and trusted key only. If the feed cannot be reached the app keeps working,
@@ -240,10 +240,16 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
                 messagebox.showerror("Update failed", failure, parent=parent)
             then()
             return
-        if not data_outside_installation(*data_paths()):
+        data_inside = not data_outside_installation(*data_paths())
+        if data_inside and product != "worker":
             messagebox.showwarning("Update available", f"Version {result.version} is available, but some of your "
                                    "data is stored inside the app folder, which an update replaces. Move it to "
                                    "another folder, then reopen the app to update.", parent=parent)
+            then()
+            return
+        if not can_update():
+            messagebox.showinfo("Update available", "Stop the Worker after its trials finish, then reopen "
+                                "the app to install the update.", parent=parent)
             then()
             return
         dialog = Toplevel(parent)
@@ -253,20 +259,29 @@ def require_latest(parent, product, data_paths=lambda: (), then=lambda: None):
         panel = ttk.Frame(dialog, padding=22)
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, text=f"TrialFleet {result.version} is available", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(panel, wraplength=420, justify="left", text=(
-            f"You have version {VERSION}. Everyone on a team must use the same version, so this update is "
-            "required. It downloads, checks its signature and restarts the app. Your campaigns, results and "
-            "workers are kept.")).pack(anchor="w", pady=(8, 16))
+        description = (
+            "TrialFleet will back up this installation, replace the app files, then restore your run data "
+            "and other user files to the same paths before restarting."
+            if data_inside else "It downloads, checks its signature and restarts the app. Your campaigns, "
+            "results and workers are kept."
+        )
+        ttk.Label(panel, wraplength=420, justify="left", text=f"You have version {VERSION}. {description}"
+                  ).pack(anchor="w", pady=(8, 16))
         if failure:
             ttk.Label(panel, wraplength=420, justify="left", text=failure).pack(anchor="w", pady=(0, 16))
         row = ttk.Frame(panel)
         row.pack(fill="x")
 
         def update():
+            if not can_update():
+                messagebox.showinfo("Update available", "Finish any active trials and stop the Worker "
+                                    "before updating.", parent=dialog)
+                return
             dialog.destroy()
             install_update(parent, product, result, on_failure=lambda _problem: parent.destroy())
 
-        ttk.Button(row, text="Update now", style="Primary.TButton", command=update).pack(side="left")
+        ttk.Button(row, text="Move data and update" if data_inside else "Update now",
+                   style="Primary.TButton", command=update).pack(side="left")
         ttk.Button(row, text="Quit", command=parent.destroy).pack(side="left", padx=8)
         dialog.protocol("WM_DELETE_WINDOW", parent.destroy)
         center_dialog(dialog, parent)

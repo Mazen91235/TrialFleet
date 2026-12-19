@@ -68,7 +68,11 @@ def server(store, bind="127.0.0.1", port=8765, cert=None, key=None):
                     if saved is not None and (not isinstance(saved, list) or len(saved) > 64
                                               or not all(isinstance(key, str) for key in saved)):
                         raise ValueError("Invalid saved worker tests")
-                    result = store.poll(device, data["health"], data["leases"], saved)
+                    pending = data.get("pending_reports")
+                    if pending is not None and (not isinstance(pending, list)
+                                                or not all(isinstance(key, str) for key in pending)):
+                        raise ValueError("Invalid pending reports")
+                    result = store.poll(device, data["health"], data["leases"], saved, pending)
                 elif self.path == "/reconnect":
                     result = {"retry": store.reconnect_requested(device)}
                 elif self.path == "/chunk":

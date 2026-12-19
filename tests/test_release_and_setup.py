@@ -19,7 +19,7 @@ from release_keys import generate_key_pair, sign_release
 from runtime_config import validate_timing
 from search import load_campaign
 from store import Store
-from update_install import rename_installation, run_update, stage_package, swap_installation, wait_for_old_app
+from update_install import INSTALL_INVENTORY, rename_installation, run_update, stage_package, swap_installation, wait_for_old_app
 from worker import stamp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +105,57 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((stage / "result.json").is_file())
         self.assertTrue((stage / "previous" / "old.txt").is_file())
         self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+
+    def test_worker_update_restores_non_package_files_before_launch(self):
+        release = release_candidate(self.publish("0.3.0"), "worker", "0.2.0", "windows-x64", self.public)
+        (self.installation / "_internal" / "obsolete.py").write_text("old dependency")
+        (self.installation / INSTALL_INVENTORY).write_text(json.dumps([
+            "old.txt", "trialfleet-worker.exe", "_internal", "_internal/obsolete.py"]))
+        data = {
+            "worker.json": b"evaluator config",
+            "evaluator.py": b"configured evaluator",
+            "runs/abc/artifact.tar.gz": b"saved artifact",
+            "runs/abc/artifact-offset.json": b"10",
+            "_internal/user-notes.txt": b"user file alongside bundled dependencies",
+        }
+        for name, content in data.items():
+            path = self.installation / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        (self.installation / "empty").mkdir()
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+
+        def started(executable, ready):
+            current = executable.parent
+            self.assertEqual(executable.read_bytes(), b"new application")
+            for name, content in data.items():
+                self.assertEqual((current / name).read_bytes(), content)
+            self.assertTrue((current / "empty").is_dir())
+            self.assertFalse((current / "old.txt").exists())
+            self.assertFalse((current / "_internal" / "obsolete.py").exists())
+            ready.touch()
+
+        swap_installation(stage, "worker", launch=started)
+        self.assertTrue((stage / "result.json").is_file())
+        self.assertEqual((stage / "previous" / "runs" / "abc" / "artifact.tar.gz").read_bytes(), b"saved artifact")
+
+    def test_worker_update_rolls_back_if_new_package_conflicts_with_user_file(self):
+        release = release_candidate(self.publish("0.3.0"), "worker", "0.2.0", "windows-x64", self.public)
+        (self.installation / "trialfleet-worker").write_bytes(b"old executable")
+        user_file = self.installation / "_internal" / "VERSION"
+        user_file.write_bytes(b"user file at new package path")
+        (self.installation / INSTALL_INVENTORY).write_text(json.dumps([
+            "trialfleet-worker.exe", "trialfleet-worker", "_internal"]))
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+
+        def rollback(executable, *, failure):
+            self.assertIn("conflicts with your file", failure)
+            self.assertEqual(executable.read_bytes(), b"old executable")
+            self.assertEqual(user_file.read_bytes(), b"user file at new package path")
+
+        with self.assertRaisesRegex(ValueError, "conflicts with your file"):
+            swap_installation(stage, "worker", launch=rollback)
+        self.assertFalse((stage / "result.json").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows retains a process object while a handle is open")
     def test_update_installs_when_old_windows_app_exits_with_an_open_handle(self):

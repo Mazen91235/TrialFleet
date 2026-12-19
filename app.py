@@ -1050,7 +1050,8 @@ def run_coordinator(store, args):
                     service = path.read_text(encoding="utf-8").strip()
                     break
         if service:
-            publisher = Publisher(service, Path(str(store.path.resolve()) + ".discovery.key"))
+            key_path, legacy_keys = store.discovery_key_paths()
+            publisher = Publisher(service, key_path, legacy_keys)
     coordinator = start_service(store, args)
     tunnel = InternetTunnel(coordinator.server_address[1], publisher=publisher) if args.internet else None
     errors = queue.Queue()

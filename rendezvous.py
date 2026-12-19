@@ -102,7 +102,7 @@ def fetch(service, key, record=None):
 
 
 class Publisher:
-    def __init__(self, service, path):
+    def __init__(self, service, path, aliases=()):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
         path = Path(path)
@@ -111,6 +111,7 @@ class Publisher:
         self.private_key = Ed25519PrivateKey.from_private_bytes(decode_key(path.read_text().strip(), 32))
         self.settings = metadata({"service": service, "key": encode_key(self.private_key.public_key().public_bytes_raw())})
         self.issued = 0
+        self.aliases = [Publisher(service, alias) for alias in aliases]
 
     def publish(self, endpoint):
         endpoint = https_origin(endpoint)
@@ -121,6 +122,8 @@ class Publisher:
                   "signature": encode_key(self.private_key.sign(signed))}
         if fetch(service, key, record).get("issued") != self.issued:
             raise ValueError("The discovery service did not confirm the updated address")
+        for alias in self.aliases:
+            alias.publish(endpoint)
 
 
 class Discovery:

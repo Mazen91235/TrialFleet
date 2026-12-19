@@ -136,6 +136,59 @@ class CoordinatorTests(unittest.TestCase):
         self.store.finish(self.second, retry["lease"], self.result(retry, self.second))
         self.assertEqual(self.store.snapshot()[3]["attempt"], retry["lease"])
 
+    def test_saved_reports_park_after_switch_and_resume_in_original_database(self):
+        original = Store(self.root / "original.sqlite", self.campaign, workers_path=self.root / "workers.sqlite")
+        next_campaign = Store(self.root / "next.sqlite", self.campaign, workers_path=original.workers_path)
+        device, token = original.enroll("worker")
+        original.setting("paused", False)
+        next_campaign.setting("paused", False)
+        old = original.poll(device, HEALTH, [])["offer"]
+        lease = old["lease"]
+        root = self.root / "spool"
+        folder = root / lease
+        folder.mkdir(parents=True)
+        payload = b"saved artifact"
+        write(folder / "request.json", old)
+        write(folder / "result.json", {"status": "passed", "validated": True, "metrics": {"cost": 3, "latency": 3},
+                                      "artifact_sha": hashlib.sha256(payload).hexdigest()})
+        (folder / "output.log").write_bytes(b"saved log")
+        (folder / "artifact.tar.gz").write_bytes(payload)
+        original.upload(device, lease, "artifact", 0, payload[:4])
+        write(folder / "artifact-offset.json", 4)
+        worker = Worker(None, root, {"mock": []})
+
+        for store in (next_campaign, original):
+            with server(store, port=0) as http:
+                listener = threading.Thread(target=http.serve_forever)
+                listener.start()
+                try:
+                    worker.client = Client(f"http://127.0.0.1:{http.server_port}", f"{device}.{token}")
+                    pending = list(worker.pending_reports())
+                    self.assertEqual(pending, [folder / "result.json"])
+                    reply = worker.client.call("poll", health=HEALTH, leases=[lease],
+                                               pending_reports=[lease], saved_tests=[])
+                    worker.resume_reports(reply, pending)
+                    worker.report_ready()
+                    if store is next_campaign:
+                        self.assertEqual(reply["cancel"], [])
+                        self.assertNotEqual(reply["offer"]["lease"], lease)
+                        self.assertEqual(worker.parked_reports, {lease})
+                        self.assertNotIn(lease, worker.reports)
+                        self.assertFalse((folder / "ack.json").exists())
+                        # Also recover receipts and closed markers written by previous Worker versions.
+                        write(folder / "ack.json", {"accepted": False})
+                        write(folder / "artifact-closed.json", True)
+                    else:
+                        self.assertEqual(reply["reportable"], [lease])
+                        self.assertIsNone(reply["offer"])
+                        self.assertFalse(worker.parked_reports)
+                        worker.reports[lease].join(timeout=8)
+                        self.assertTrue(json.loads((folder / "ack.json").read_bytes())["accepted"])
+                        self.assertEqual(original.outcome(lease)["artifact_bytes"], len(payload))
+                finally:
+                    http.shutdown()
+                    listener.join()
+
     def test_expiration_reassignment_and_late_evidence(self):
         old = self.offer()
         self.now += 21

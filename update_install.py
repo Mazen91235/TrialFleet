@@ -20,6 +20,7 @@ MAX_ARCHIVE = 1_073_741_824
 MAX_EXTRACTED = 2_147_483_648
 MAX_FILES = 20000
 WINDOWS_RENAME_DENIED = {5, 32, 33}
+INSTALL_INVENTORY = ".trialfleet-installed.json"
 
 
 def native_name(app):
@@ -135,7 +136,9 @@ def handoff(stage, app):
     shutil.copytree(helper_source, helper_dir, symlinks=True)
     helper = helper_dir / executable_name("worker-engine")
     options = detached()
-    log = state_home() / "last-update.log"
+    home = state_home().resolve()
+    installation = Path(sys.executable).resolve().parent
+    log = (stage if home.is_relative_to(installation) else home) / "last-update.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("w", encoding="utf-8") as file:
         subprocess.Popen([str(helper), "update", str(stage), app, str(os.getpid()), identity],
@@ -205,6 +208,46 @@ def activate_incoming(incoming, installation, executable):
         raise
 
 
+def restore_worker_files(previous, installation, name):
+    """Restore files that were not installed by the previous Worker package."""
+    inventory = previous / INSTALL_INVENTORY
+    tracked = inventory.is_file()
+    if tracked:
+        packaged = set(json.loads(inventory.read_text(encoding="utf-8")))
+    else:
+        # Packages built before the inventory kept all bundled dependencies in these directories.
+        packaged = {executable_name(name)}
+    packaged.add(INSTALL_INVENTORY)
+
+    def restore(folder):
+        for source in folder.iterdir():
+            relative = source.relative_to(previous)
+            if not tracked and relative.parts[0] in {"_internal", "engine"}:
+                continue
+            target = installation / relative
+            managed = relative.as_posix() in packaged
+            if os.name == "nt" and source.is_junction():
+                if not managed:
+                    raise ValueError(f"Cannot preserve directory junction {relative}. Move it out before updating.")
+            elif source.is_dir() and not source.is_symlink():
+                if not managed:
+                    if target.is_symlink() or (target.exists() and not target.is_dir()):
+                        raise ValueError(f"The update conflicts with your folder {relative}.")
+                    if target.parent.resolve() != target.parent:
+                        raise ValueError(f"Cannot restore {relative} through a redirected folder.")
+                    target.mkdir(parents=True, exist_ok=True)
+                restore(source)
+            elif not managed:
+                if target.exists() or target.is_symlink():
+                    raise ValueError(f"The update conflicts with your file {relative}.")
+                if target.parent.resolve() != target.parent:
+                    raise ValueError(f"Cannot restore {relative} through a redirected folder.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target, follow_symlinks=False)
+
+    restore(previous)
+
+
 def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
     name = native_name(app)
     target = (stage / "target").read_text(encoding="utf-8").strip() if (stage / "target").is_file() else name
@@ -221,6 +264,8 @@ def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
         rename_installation(current, previous)
         moved = True
         activate_incoming(incoming, current, executable)
+        if app == "worker":
+            restore_worker_files(previous, current, name)
         started = launch(executable, ready)
         until = time.monotonic() + startup_timeout
         while not ready.exists():
