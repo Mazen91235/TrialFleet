@@ -170,30 +170,49 @@ def install_update(parent, product, result, on_failure=None):
     progress.transient(parent)
     progress.grab_set()
     progress.protocol("WM_DELETE_WINDOW", lambda: None)
-    ttk.Label(progress, padding=18, text=f"Downloading and verifying version {result.version}…").pack()
-    bar = ttk.Progressbar(progress, mode="indeterminate", length=320)
+    step = ttk.Label(progress, padding=18, text=f"Preparing v{result.version}…", width=43)
+    step.pack()
+    bar = ttk.Progressbar(progress, mode="indeterminate", maximum=100, length=320)
     bar.pack(padx=18, pady=(0, 18))
     bar.start(100)
     center_dialog(progress, parent)
     outcomes = Queue()
+    updates = Queue()
 
     def prepare():
         try:
-            stage = stage_package(result, product, Path(sys.executable).resolve().parent, open_url, os.name == "nt")
+            stage = stage_package(result, product, Path(sys.executable).resolve().parent, open_url, os.name == "nt",
+                                  progress=lambda phase, read=0, total=0: updates.put((phase, read, total)))
             outcomes.put((stage, None))
         except Exception as exc:
             outcomes.put((None, str(exc)))
 
     def finish():
+        latest = None
+        while not updates.empty():
+            latest = updates.get_nowait()
+        if latest:
+            phase, count, total = latest
+            if total:
+                bar.stop()
+                value = 100 * count // total
+                bar.configure(mode="determinate", value=value)
+                step.configure(text=f"Downloading v{result.version}  •  {value}%")
+            else:
+                if str(bar["mode"]) != "indeterminate":
+                    bar.configure(mode="indeterminate", value=0)
+                    bar.start(100)
+                step.configure(text=phase)
         try:
             stage, problem = outcomes.get_nowait()
         except Empty:
             parent.after(100, finish)
             return
+        bar.stop()
         progress.destroy()
         if not problem:
             try:
-                handoff(stage, product)
+                handoff(stage, product, show_progress=True)
             except (OSError, ValueError, RuntimeError) as exc:
                 problem = str(exc)
         if problem:

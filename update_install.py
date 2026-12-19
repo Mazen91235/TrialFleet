@@ -13,7 +13,7 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from desktop_runtime import FROZEN, state_home, worker_command
+from desktop_runtime import FROZEN, restore_linux_library_path, state_home, worker_command
 from worker import stamp, windows_process_stamp
 
 MAX_ARCHIVE = 1_073_741_824
@@ -83,11 +83,12 @@ def extract_update(archive, destination, root, windows):
                 package.extract(member, destination, filter="data")
 
 
-def download_package(update, archive, open_url):
+def download_package(update, archive, open_url, progress=lambda *_: None):
     if update.size is None or not 0 < update.size <= MAX_ARCHIVE:
         raise ValueError("The signed update must declare a valid archive size")
     digest = hashlib.sha256()
     total = 0
+    progress("Downloading update…", total, update.size)
     with open_url(update.url, timeout=30) as response, archive.open("xb") as file:
         if "text/html" in response.headers.get("Content-Type", "").lower():
             raise ValueError("The download link returned a preview, sign-in, or confirmation page")
@@ -97,11 +98,13 @@ def download_package(update, archive, open_url):
                 raise ValueError("The downloaded package is larger than its signed size")
             file.write(chunk)
             digest.update(chunk)
+            progress("Downloading update…", total, update.size)
+    progress("Verifying downloaded package…")
     if total != update.size or digest.hexdigest() != update.digest.lower():
         raise ValueError("The downloaded package did not match the signed size and SHA-256")
 
 
-def stage_package(update, app, installation, open_url, windows):
+def stage_package(update, app, installation, open_url, windows, progress=lambda *_: None):
     root = native_name(app)
     # Any folder name works ("trialfleet-worker", or "trialfleet-worker-0.3.0-windows-x64" from Extract All);
     # it only has to hold the complete app.
@@ -112,7 +115,8 @@ def stage_package(update, app, installation, open_url, windows):
     try:
         (stage / "target").write_text(installation.name, encoding="utf-8")
         archive = stage / "package"
-        download_package(update, archive, open_url)
+        download_package(update, archive, open_url, progress)
+        progress("Extracting update…")
         extract_update(archive, stage / "incoming", root, windows)
         package = stage / "incoming" / root
         exe = package / (root + (".exe" if windows else ""))
@@ -125,7 +129,7 @@ def stage_package(update, app, installation, open_url, windows):
         raise
 
 
-def handoff(stage, app):
+def handoff(stage, app, show_progress=False):
     if not FROZEN:
         raise RuntimeError("Install updates from the packaged desktop app")
     identity = stamp(os.getpid())
@@ -140,13 +144,18 @@ def handoff(stage, app):
     installation = Path(sys.executable).resolve().parent
     log = (stage if home.is_relative_to(installation) else home) / "last-update.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    command = [str(helper), "update", str(stage), app, str(os.getpid()), identity]
+    if show_progress:
+        command.append("gui")
     with log.open("w", encoding="utf-8") as file:
-        subprocess.Popen([str(helper), "update", str(stage), app, str(os.getpid()), identity],
-                         cwd=stage, stdout=file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **options)
+        subprocess.Popen(command, cwd=stage, stdout=file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         **options)
 
 
 def detached():
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    if FROZEN and sys.platform.startswith("linux"):
+        restore_linux_library_path(env)
     if os.name == "nt":
         from desktop_runtime import outlive_app_flags
         return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP |
@@ -250,7 +259,7 @@ def restore_worker_files(previous, installation, name):
     restore(previous)
 
 
-def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
+def swap_installation(stage, app, launch=launch_installed, startup_timeout=20, progress=lambda *_: None):
     name = native_name(app)
     target = (stage / "target").read_text(encoding="utf-8").strip() if (stage / "target").is_file() else name
     if not target or Path(target).name != target or target.startswith("."):
@@ -263,11 +272,15 @@ def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
     started = None
     moved = False
     try:
+        progress("Backing up the installed app…")
         rename_installation(current, previous)
         moved = True
+        progress("Installing the update…")
         activate_incoming(incoming, current, executable)
         if app == "worker":
+            progress("Restoring Worker data…")
             restore_worker_files(previous, current, name)
+        progress("Starting the updated app…")
         started = launch(executable, ready)
         until = time.monotonic() + startup_timeout
         while not ready.exists():
@@ -275,6 +288,7 @@ def swap_installation(stage, app, launch=launch_installed, startup_timeout=20):
                 raise RuntimeError("The updated app did not start")
             time.sleep(.1)
     except Exception as exc:
+        progress("Restoring the previous version…")
         if started is not None and started.poll() is None:
             started.terminate()
             started.wait(timeout=8)
@@ -336,10 +350,73 @@ def wait_for_old_app(pid, identity, timeout=40):
         time.sleep(.15)
 
 
-def run_update(stage, app, pid, identity):
+def install_progress_window(install):
+    from queue import Empty, SimpleQueue
+    from threading import Thread
+
+    try:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except ImportError:
+        install()
+        return
+    try:
+        window = tk.Tk()
+    except tk.TclError:
+        install()
+        return
+    window.title("Updating TrialFleet")
+    window.resizable(False, False)
+    window.protocol("WM_DELETE_WINDOW", lambda: None)
+    message = tk.StringVar(value="Waiting for the old app to close…")
+    ttk.Label(window, padding=18, textvariable=message, width=43).pack()
+    bar = ttk.Progressbar(window, mode="indeterminate", length=320)
+    bar.pack(padx=18, pady=(0, 18))
+    bar.start(100)
+    stages = SimpleQueue()
+    result = SimpleQueue()
+    failure = None
+
+    def perform():
+        try:
+            install(stages.put)
+        except Exception as exc:
+            result.put(exc)
+        else:
+            result.put(None)
+
+    def refresh():
+        nonlocal failure
+        while not stages.empty():
+            message.set(stages.get_nowait())
+        try:
+            failure = result.get_nowait()
+        except Empty:
+            window.after(100, refresh)
+            return
+        if failure:
+            messagebox.showerror("Update failed", str(failure), parent=window)
+        window.quit()
+
+    Thread(target=perform, daemon=True).start()
+    window.after(100, refresh)
+    window.mainloop()
+    bar.stop()
+    window.destroy()
+    if failure:
+        raise failure
+
+
+def run_update(stage, app, pid, identity, presentation=""):
     stage = Path(stage).resolve()
     if not stage.name.startswith(f".{native_name(app)}-update-"):
         raise ValueError("Invalid staging directory")
-    wait_for_old_app(int(pid), identity)
-    swap_installation(stage, app)
-    print(f"Update installed. Previous files are in {stage / 'previous'}.")
+    def install(progress=lambda *_: None):
+        wait_for_old_app(int(pid), identity)
+        swap_installation(stage, app, progress=progress)
+        print(f"Update installed. Previous files are in {stage / 'previous'}.")
+
+    if presentation == "gui":
+        install_progress_window(install)
+    else:
+        install()

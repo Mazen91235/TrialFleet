@@ -38,8 +38,22 @@ def restore_linux_library_path(env):
     """Undo the frozen executable's library path before starting another program."""
     original = env.pop("LD_LIBRARY_PATH_ORIG", None)
     env.pop("LD_LIBRARY_PATH", None)
-    if original is not None:
-        env["LD_LIBRARY_PATH"] = original
+    if not original:
+        return
+    host_paths = []
+    bundle = getattr(sys, "_MEIPASS", None)
+    for entry in original.split(os.pathsep):
+        path = Path(entry)
+        parent = path.parent
+        update_helper = (path.name == "_internal" and parent.name == "helper"
+                         and parent.parent.name.startswith(".trialfleet-")
+                         and "-update-" in parent.parent.name)
+        app_bundle = path.name == "_internal" and any(
+            (parent / name).is_file() for name in ("trialfleet-coordinator", "trialfleet-worker", "worker-engine"))
+        if not (update_helper or app_bundle or (bundle and path == Path(bundle))):
+            host_paths.append(entry)
+    if host_paths:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(host_paths)
 
 
 def state_home():

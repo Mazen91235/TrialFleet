@@ -19,7 +19,8 @@ from release_keys import generate_key_pair, sign_release
 from runtime_config import validate_timing
 from search import load_campaign
 from store import Store
-from update_install import INSTALL_INVENTORY, rename_installation, run_update, stage_package, swap_installation, wait_for_old_app
+from update_install import (INSTALL_INVENTORY, launch_installed, rename_installation, run_update, stage_package,
+                            swap_installation, wait_for_old_app)
 from worker import stamp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,16 +76,44 @@ class ReleaseTests(unittest.TestCase):
     def test_signed_update_swaps_app_and_leaves_worker_state(self):
         url = self.publish("0.3.0")
         release = release_candidate(url, "worker", "0.2.0", "windows-x64", self.public)
-        stage = stage_package(release, "worker", self.installation, open_url, windows=True)
+        events = []
+        report = lambda *event: events.append(event)
+        stage = stage_package(release, "worker", self.installation, open_url, windows=True, progress=report)
+        self.assertEqual([(event[1], event[2]) for event in events if len(event) == 3],
+                         [(0, release.size), (release.size, release.size)])
+        self.assertEqual([event[0] for event in events[-2:]], ["Verifying downloaded package…", "Extracting update…"])
 
         def started(executable, ready):
             self.assertEqual(executable.read_bytes(), b"new application")
             ready.touch()
 
-        swap_installation(stage, "worker", launch=started)
+        swap_installation(stage, "worker", launch=started, progress=report)
+        self.assertEqual([event[0] for event in events[-4:]], [
+            "Backing up the installed app…", "Installing the update…", "Restoring Worker data…",
+            "Starting the updated app…"])
         self.assertEqual((stage / "previous" / "old.txt").read_text(), "old app")
         self.assertTrue((stage / "result.json").is_file())
         self.assertEqual(self.user_state.read_bytes(), b"persistent worker credentials")
+
+    def test_linux_relaunch_keeps_host_library_paths_and_drops_frozen_paths(self):
+        host_library = self.root / "host-library"
+        previous_app = self.root / "trialfleet-worker"
+        previous_app.mkdir()
+        (previous_app / "trialfleet-worker").touch()
+        old_helper = self.root / ".trialfleet-worker-update-old" / "helper" / "_internal"
+        active_helper = self.root / ".trialfleet-worker-update-new" / "helper" / "_internal"
+        previous_bundle = previous_app / "_internal"
+        original = os.pathsep.join(map(str, (old_helper, host_library, previous_bundle)))
+        adjusted = os.pathsep.join((str(active_helper), original))
+        with (patch("update_install.FROZEN", True), patch.object(sys, "platform", "linux"),
+              patch.dict(os.environ, {"LD_LIBRARY_PATH": adjusted, "LD_LIBRARY_PATH_ORIG": original}),
+              patch("update_install.subprocess.Popen") as launch):
+            launch_installed(previous_app / "trialfleet-worker")
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env["LD_LIBRARY_PATH"], str(host_library))
+            self.assertNotIn("LD_LIBRARY_PATH_ORIG", env)
+            self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], adjusted)
 
     def test_incoming_folder_locked_by_reader(self):
         release = release_candidate(self.publish("0.3.0"), "worker", "0.2.0", "windows-x64", self.public)
