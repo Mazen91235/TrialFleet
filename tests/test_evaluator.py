@@ -35,6 +35,12 @@ netlist.parent.mkdir(parents=True)
 netlist.write_text('test netlist')
 (run / 'resolved.json').write_text(json.dumps(config))
 (run / 'final/metrics.json').write_text(json.dumps({'clean': True}))
+for name in ('odb', 'mag_gds'):
+    (run / 'final' / name).mkdir()
+    (run / 'final' / name / 'big.bin').write_bytes(b'x' * 1000)
+(run / 'final/def').mkdir()
+(run / 'final/def/conv_accel.def').write_bytes(__import__('os').urandom(4000))
+Path('flow-ran').touch()
 """
 
 
@@ -48,23 +54,38 @@ from types import SimpleNamespace
 
 example, source, flow, request = map(Path, sys.argv[1:])
 entry = runpy.run_path(str(example))["main"]
+mode = os.environ.get("FIXTURE_MODE", "")
 
 def reference_cycles(need_sim, overlapped):
     assert not need_sim and not overlapped
-    assert (source / "gls-passed").is_file(), "PPA read before gate-level simulation"
+    if mode == "cycles-exit" and (source / "flow-ran").is_file():
+        sys.exit(1)  # run.py's fail() after the flow
+    if (source / "flow-ran").is_file():
+        assert (source / "gls-passed").is_file(), "PPA read before gate-level simulation"
     return [20, 30]
+
+def ppa(metrics, cycles):
+    if mode == "ppa-crash" and (source / "flow-ran").is_file():
+        raise AttributeError("unexpected course change")
+    result = {"time_ms": metrics["CLOCK_PERIOD"] * sum(cycles), "area_mm2": 1.0, "energy_uJ": 2.0}
+    if mode == "ppa-no-energy":
+        del result["energy_uJ"]
+    return result
 
 course = SimpleNamespace(
     TESTS=["tests/public", "tests/regress", "tests/ppa"],
     clock_period=lambda run: json.loads((run / "resolved.json").read_text())["CLOCK_PERIOD"],
-    flow_checks=lambda metrics: ({"drc": 0}, metrics["clean"]),
+    flow_checks=lambda metrics: ({"drc": 0}, metrics.get("clean", False)),
     ref_cycles=reference_cycles,
-    ppa=lambda metrics, cycles: {"time_ms": metrics["CLOCK_PERIOD"] * sum(cycles)},
+    ppa=ppa,
 )
 tooling = (source, source, dict(os.environ), lambda argv: [sys.executable, str(flow), *argv],
            {"fixture": "yes"})
-entry.__globals__.update(preflight=lambda *_: tooling, stage_source=lambda *_: (source, course),
-                         oom_counter=lambda: None)
+module = entry.__globals__
+module.update(preflight=lambda *_: tooling, stage_source=lambda *_: (source, course),
+              oom_counter=lambda: None, committed_metrics=lambda *_: {"clean": True})
+if os.environ.get("FIXTURE_ARTIFACT_LIMIT"):
+    module["ARTIFACT_LIMIT"] = int(os.environ["FIXTURE_ARTIFACT_LIMIT"])
 entry([str(request)])
 """
 
@@ -83,9 +104,12 @@ class EvaluatorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unsupported accelerator reference-cycle API"):
             reader(SimpleNamespace(ref_cycles=lambda first, second: None))
 
-    def test_verified_ppa_result_handoff_reaches_coordinator(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-            folder = Path(temp)
+    def handoff(self, folder, mode="", limit=None):
+        """Run the evaluator as a Worker job against a live Coordinator; return what it recorded."""
+        env = {"FIXTURE_MODE": mode}
+        if limit:
+            env["FIXTURE_ARTIFACT_LIMIT"] = str(limit)
+        with patch.dict(os.environ, env):
             source = folder / "source"
             for child in ("scripts", "config"):
                 (source / child).mkdir(parents=True, exist_ok=True)
@@ -93,9 +117,12 @@ class EvaluatorTests(unittest.TestCase):
             for child in ("fix_sram_lib", "run_unit"):
                 (source / "scripts" / (child + ".py")).write_text("pass\n")
             (source / "scripts/sim.py").write_text(
-                "import sys\nfrom pathlib import Path\n"
+                "import os, sys\nfrom pathlib import Path\n"
                 "if '--gls' in sys.argv:\n"
                 "    assert Path(sys.argv[sys.argv.index('--gls') + 1]).is_file()\n"
+                "    if os.environ.get('FIXTURE_MODE') == 'gls-flaky' and not Path('gls-once').exists():\n"
+                "        Path('gls-once').touch()\n"
+                "        sys.exit('simulated timeout under load')\n"
                 "    Path('gls-passed').touch()\n")
             stub = folder / "flow.py"
             stub.write_text(FAKE_FLOW)
@@ -133,10 +160,14 @@ class EvaluatorTests(unittest.TestCase):
                 finally:
                     http.shutdown()
                     listener.join()
-            outcome = json.loads((attempt / "result.json").read_bytes())
+            return store, lease, attempt, source, json.loads((attempt / "result.json").read_bytes())
+
+    def test_verified_ppa_result_handoff_reaches_coordinator(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            store, lease, attempt, _, outcome = self.handoff(Path(temp))
             self.assertEqual(outcome["status"], "passed")
             self.assertTrue(outcome["validated"])
-            self.assertEqual(outcome["metrics"], {"time_ms": 1050})
+            self.assertEqual(outcome["metrics"], {"time_ms": 1050, "area_mm2": 1.0, "energy_uJ": 2.0})
             self.assertEqual(json.loads((attempt / "ack.json").read_bytes()), {"accepted": True, "status": "passed"})
             self.assertEqual(store.snapshot()[3]["attempt"], lease)
             archive = attempt / "artifact.tar.gz"
@@ -150,6 +181,43 @@ class EvaluatorTests(unittest.TestCase):
                 config = json.load(bundle.extractfile("config/config.json"))
             self.assertEqual(config["CLOCK_PERIOD"], 21)
             self.assertEqual(config["DIE_AREA"], [0, 0, 1170, 1316])
+            with tarfile.open(attempt / "artifact.tar.gz") as bundle:
+                names = bundle.getnames()
+            self.assertIn("final/def/conv_accel.def", names)
+            self.assertFalse([name for name in names if name.startswith(("final/odb", "final/mag_gds"))], names)
+
+    def test_crash_after_the_flow_still_reports_a_reason(self):
+        for mode, reason in (("cycles-exit", "Reference cycle count stopped"),
+                             ("ppa-crash", "Evaluator error: AttributeError")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+                store, lease, attempt, source, outcome = self.handoff(Path(temp), mode)
+                self.assertTrue((source / "flow-ran").is_file())
+                self.assertEqual(outcome["status"], "failed")
+                self.assertIn(reason, outcome["reason"])
+                self.assertTrue((attempt / "ack.json").is_file(), "Coordinator never received the result")
+
+    def test_api_mismatch_is_caught_before_the_flow_starts(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            _, _, attempt, source, outcome = self.handoff(Path(temp), "ppa-no-energy")
+            self.assertEqual(outcome["status"], "environment")
+            self.assertIn("energy_uJ", outcome["reason"])
+            self.assertFalse((source / "flow-ran").exists(), "the flow ran although PPA could not be computed")
+
+    def test_flaky_gate_level_run_is_retried(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            _, _, _, source, outcome = self.handoff(Path(temp), "gls-flaky")
+            self.assertTrue((source / "gls-once").exists())
+            self.assertEqual(outcome["status"], "passed", outcome.get("reason"))
+
+    def test_oversized_artifact_falls_back_to_core_views(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            store, lease, attempt, _, outcome = self.handoff(Path(temp), limit=3000)
+            self.assertEqual(outcome["status"], "passed", outcome.get("reason"))
+            with tarfile.open(attempt / "artifact.tar.gz") as bundle:
+                names = bundle.getnames()
+            self.assertIn("final/nl/conv_accel.nl.v", names)
+            self.assertNotIn("final/def/conv_accel.def", names)
+            self.assertEqual(json.loads((attempt / "ack.json").read_bytes())["status"], "passed")
 
     def test_resource_sample_handles_absent_gpu_and_optional_process_counters(self):
         with tempfile.TemporaryDirectory() as temp, patch("telemetry.nvidia_query", return_value=None):

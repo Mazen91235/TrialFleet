@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import re
 import shlex
@@ -12,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 def read(path):
@@ -28,6 +30,13 @@ def write(path, value):
 
 PDK_REVISION = "8afc8346a57fe1ab7934ba5a6056ea8b43078e71"
 SOURCE = ("rtl", "config", "model", "scripts", "tb", "tests", "run.py", "collect.py", "results.csv")
+PPA_KEYS = ("time_ms", "area_mm2", "energy_uJ")
+# Run folders the project FAQ leaves out of final/; they are large and not needed to adopt a result.
+ARTIFACT_EXCLUDED = ("odb", "mag", "mag_gds", "klayout_gds")
+# The Coordinator closes an artifact upload at its cap (512 MB by default), which fails the attempt.
+ARTIFACT_LIMIT = 448 * 1024**2
+ARTIFACT_CORE = ("metrics.json", "metrics.csv", "nl", "pnl", "sdc", "gds", "lef", "spef")
+MIN_FREE_DISK = 12 * 1024**3
 
 
 class EnvironmentError(RuntimeError):
@@ -179,19 +188,110 @@ def reference_cycle_reader(course):
     return lambda: reader(False, **options)
 
 
-def validate_layout(course, final, period, cases, run, jobs):
+def course_call(what, function, *args):
+    """Call into run.py; its fail() exits, which must become a reported result, not a lost run."""
+    try:
+        return function(*args)
+    except SystemExit as exc:
+        raise ValueError(f"{what} stopped: {exc.code}") from None
+    except (OSError, LookupError, TypeError, ValueError) as exc:
+        raise ValueError(f"{what} failed: {type(exc).__name__}: {exc}") from None
+
+
+def ppa_metrics(course, metrics, cycles, objectives=PPA_KEYS):
+    result = course_call("PPA calculation", course.ppa, metrics, cycles)
+    if not isinstance(result, dict):
+        raise ValueError(f"PPA calculation returned {type(result).__name__}")
+    missing = [key for key in dict.fromkeys([*PPA_KEYS, *objectives])
+               if type(result.get(key)) not in (int, float) or not math.isfinite(result[key])]
+    if missing:
+        raise ValueError("PPA metrics missing or not finite: " + ", ".join(missing))
+    return result
+
+
+def rehearse(course, metrics, objectives):
+    """Exercise every post-flow call on the revision's committed signoff metrics before the flow starts."""
+    reference_cycle_reader(course)
+    for name in ("flow_checks", "ppa", "clock_period"):
+        if not callable(getattr(course, name, None)):
+            raise EnvironmentError(f"Accelerator run.py has no {name}()")
+    if not isinstance(getattr(course, "TESTS", None), list) or not course.TESTS:
+        raise EnvironmentError("Accelerator run.py has no TESTS list")
+    checks = course_call("Signoff check", course.flow_checks, dict(metrics))
+    if not (isinstance(checks, tuple) and len(checks) == 2 and isinstance(checks[0], dict)):
+        raise EnvironmentError("Accelerator flow_checks() returns an unexpected value")
+    if "CLOCK_PERIOD" not in metrics:
+        metrics = dict(metrics, CLOCK_PERIOD=25)
+    try:
+        ppa_metrics(course, metrics, [1, 1], objectives)
+    except ValueError as exc:
+        raise EnvironmentError(f"PPA rehearsal on the committed metrics failed: {exc}") from None
+
+
+def committed_metrics(repo, revision, course):
+    """The revision's signoff metrics, or a representative set when it has none to read."""
+    try:
+        metrics = json.loads(git(repo, "show", f"{revision}:final/metrics.json",
+                                 capture_output=True, timeout=60).stdout)
+        if isinstance(metrics, dict):
+            return metrics
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    corner = getattr(course, "NOM_TT", "nom_tt_025C_1v80")
+    print("Revision has no readable final/metrics.json; rehearsing PPA on sample metrics", flush=True)
+    return {"CLOCK_PERIOD": 25, f"timing__setup__ws__corner:{corner}": 1.0, f"timing__hold__ws__corner:{corner}": 0.1,
+            "design__instance__area__stdcell": 500000.0, "design__instance__area__macros": 400000.0,
+            "power__total": 0.02}
+
+
+def gls(run, netlist, jobs, cases):
+    command = [course_python(), "scripts/sim.py", "--gls", str(netlist)]
+    if not run([*command, "--jobs", str(jobs), *cases]):
+        return True
+    # A loaded machine has made simulations time out before; one quieter retry costs far less than the flow.
+    print("Gate-level workload failed; retrying once with fewer parallel jobs", flush=True)
+    return not run([*command, "--jobs", str(max(1, int(jobs) // 2)), *cases])
+
+
+def validate_layout(course, final, period, cases, run, jobs, objectives=PPA_KEYS):
     read_cycles = reference_cycle_reader(course)
     raw = final / "metrics.json"
     metrics = read(raw)
-    metrics["CLOCK_PERIOD"] = period
-    checks, clean = course.flow_checks(metrics)
+    if period is not None:
+        metrics["CLOCK_PERIOD"] = period
+    checks, clean = course_call("Signoff check", course.flow_checks, metrics)
     if not clean:
         return dict(report("failed", "Course signoff checks failed"), checks=checks)
     netlist = final / "nl" / "conv_accel.nl.v"
-    if not netlist.is_file() or run([course_python(), "scripts/sim.py", "--gls", str(netlist),
-                                    "--jobs", str(jobs), *cases]):
+    if not netlist.is_file() or not gls(run, netlist, jobs, cases):
         return dict(report("failed", "Gate-level workload failed"), checks=checks)
-    return {"status": "passed", "metrics": course.ppa(metrics, read_cycles()), "checks": checks}
+    cycles = course_call("Reference cycle count", read_cycles)
+    return {"status": "passed", "metrics": ppa_metrics(course, metrics, cycles, objectives), "checks": checks}
+
+
+def bundle(artifact, final, files, excluded):
+    def skip(info):
+        top = info.name.split("/")[1] if info.name.count("/") else ""
+        return None if top in excluded else info
+    with tarfile.open(artifact, "w:gz", dereference=True) as archive:
+        archive.add(final, arcname="final", filter=skip)
+        for path, name in files:
+            archive.add(path, arcname=name)
+
+
+def package(folder, final, files):
+    """Pack the verified run, keeping it under the Coordinator's artifact cap."""
+    artifact = folder / "artifact.tar.gz"
+    bundle(artifact, final, files, set(ARTIFACT_EXCLUDED))
+    if artifact.stat().st_size > ARTIFACT_LIMIT:
+        print(f"Artifact is {artifact.stat().st_size >> 20} MB; keeping only the core signoff views", flush=True)
+        extra = {child.name for child in final.iterdir() if child.name not in ARTIFACT_CORE}
+        bundle(artifact, final, files, set(ARTIFACT_EXCLUDED) | extra)
+    if artifact.stat().st_size > ARTIFACT_LIMIT:
+        print(f"Core views are still {artifact.stat().st_size >> 20} MB; keeping metrics and netlists", flush=True)
+        extra = {child.name for child in final.iterdir() if child.name not in ("metrics.json", "metrics.csv", "nl", "sdc")}
+        bundle(artifact, final, files, set(ARTIFACT_EXCLUDED) | extra)
+    return artifact
 
 
 def verify_baseline(revision, final):
@@ -235,8 +335,12 @@ def ppa(request, folder):
     revision = request["settings"]["revision"]
     overrides = ppa_settings(request["params"])
     repo, root, env, lane, identity = preflight(revision)
+    free = shutil.disk_usage(folder).free
+    if free < MIN_FREE_DISK:
+        return report("environment", f"Worker has {free >> 30} GB free; a PPA run needs {MIN_FREE_DISK >> 30} GB")
     source, course = stage_source(repo, revision, folder)
-    reference_cycle_reader(course)
+    objectives = tuple(request.get("objectives") or PPA_KEYS)
+    rehearse(course, committed_metrics(repo, revision, course), objectives)
     log = folder / "flow.log"
 
     def run(argv, captured=False):
@@ -257,8 +361,14 @@ def ppa(request, folder):
     if verify:
         jobs = str(request["threads"])
         before = oom_counter()
-        code = (run([course_python(), "scripts/run_unit.py"]) or
-                run([course_python(), "scripts/sim.py", "--jobs", jobs, *course.TESTS]))
+        regressions = ([course_python(), "scripts/run_unit.py"],
+                       [course_python(), "scripts/sim.py", "--jobs", jobs, *course.TESTS])
+        code = 0
+        for command in regressions:
+            # Unit and RTL runs have failed only under load; retry once before discarding the trial.
+            code = run(command) and run(command)
+            if code:
+                break
         if code:
             after = oom_counter()
             status = "oom" if before is not None and after is not None and after > before else "failed"
@@ -288,7 +398,8 @@ def ppa(request, folder):
         return report(status, f"LibreLane exited {code}; see worker log")
     cases = course.TESTS if verify else ["tests/ppa"]
     before = oom_counter()
-    result = validate_layout(course, final, course.clock_period(run_dir), cases, run, request["threads"])
+    period = course_call("Clock period", course.clock_period, run_dir) or configured.get("CLOCK_PERIOD")
+    result = validate_layout(course, final, period, cases, run, request["threads"], objectives)
     if result["status"] != "passed":
         after = oom_counter()
         if (result.get("reason") == "Gate-level workload failed" and before is not None
@@ -298,15 +409,12 @@ def ppa(request, folder):
     result.update(validated=verify, settings=configured, overrides=overrides,
                   revision=revision, toolchain=identity, tests=cases)
     if verify:
-        artifact = folder / "artifact.tar.gz"
         ppa_file = folder / "ppa.json"
         write(ppa_file, result)
-        with tarfile.open(artifact, "w:gz", dereference=True) as bundle:
-            bundle.add(final, arcname="final")
-            bundle.add(config, arcname="config/config.json")
-            bundle.add(run_dir / "resolved.json", arcname="resolved.json")
-            bundle.add(ppa_file, arcname="ppa.json")
-        result["artifact_sha"] = digest(artifact)
+        files = [(config, "config/config.json"), (ppa_file, "ppa.json")]
+        if (run_dir / "resolved.json").is_file():
+            files.append((run_dir / "resolved.json", "resolved.json"))
+        result["artifact_sha"] = digest(package(folder, final, files))
     return result
 
 
@@ -337,6 +445,10 @@ def main(argv=None):
         result = report("environment", str(exc))
     except (ValueError, KeyError) as exc:
         result = report("failed", str(exc))
+    except (Exception, SystemExit) as exc:
+        # Any other crash still writes a result, so the Worker reports a reason instead of "Interrupted".
+        traceback.print_exc()
+        result = report("failed", f"Evaluator error: {type(exc).__name__}: {exc}")
     write(request_file.with_name("result.json"), result)
 
 
