@@ -630,8 +630,10 @@ def desktop(store, args, coordinator, errors, tunnel=None):
             return
         refresh(reschedule=False)
         if action == "repeat":
-            pool_view.selection_set(str(changed))
-            pool_view.see(str(changed))
+            fresh = str(changed)
+            if pool_view.exists(fresh):
+                pool_view.selection_set(fresh)
+                pool_view.see(fresh)
             set_status(f"Trial {changed} is a fresh run of {target}. Dispatch assigns it automatically.")
         else:
             verb = "interrupted" if action == "interrupt" else "skipped"
@@ -707,7 +709,27 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for key in set(widget.get_children()) - rows.keys():
             widget.delete(key)
 
+    refresh_error = None
+
     def refresh(reschedule=True):
+        nonlocal refresh_error
+        try:
+            refresh_dashboard()
+        except Exception as exc:
+            refresh_error = f"Dashboard refresh failed. Retrying. {exc}"
+            progress.set("Dashboard data is stale. Retrying…")
+            for value in kpi.values():
+                value.set("—")
+            set_status(refresh_error)
+        else:
+            if refresh_error is not None and status.get() == refresh_error:
+                set_status("Dashboard refreshed.")
+            refresh_error = None
+        finally:
+            if reschedule:
+                window.after(1800, refresh)
+
+    def refresh_dashboard():
         trials, machines, attempts, best = store.snapshot()
         model.update(trials={r["id"]: r for r in trials}, devices={r["id"]: r for r in machines},
                      attempts={r["id"]: r for r in attempts}, best=best)
@@ -832,8 +854,6 @@ def desktop(store, args, coordinator, errors, tunnel=None):
         for messages in (errors, notifications):
             while not messages.empty():
                 set_status(messages.get_nowait())
-        if reschedule:
-            window.after(1800, refresh)
 
     demo = store.campaign["adapter"] == "mock"
     name = campaign_label(args.campaign)
