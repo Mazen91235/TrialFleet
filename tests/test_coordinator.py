@@ -164,7 +164,7 @@ class CoordinatorTests(unittest.TestCase):
                 try:
                     worker.client = Client(f"http://127.0.0.1:{http.server_port}", f"{device}.{token}")
                     pending = list(worker.pending_reports())
-                    self.assertEqual(pending, [folder / "result.json"])
+                    self.assertEqual(pending, [(folder / "result.json").resolve()])
                     reply = worker.client.call("poll", health=HEALTH, leases=[lease],
                                                pending_reports=[lease], saved_tests=[])
                     worker.resume_reports(reply, pending)
