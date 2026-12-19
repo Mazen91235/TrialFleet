@@ -1,6 +1,7 @@
 """Example evaluator for the accelerator course flow."""
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -166,7 +167,20 @@ def stage_source(repo, revision, folder):
     return source, course
 
 
+def reference_cycle_reader(course):
+    """Select the base workload with either version of the accelerator's API."""
+    reader = course.ref_cycles
+    signature = inspect.signature(reader)
+    options = {"overlapped": False} if "overlapped" in signature.parameters else {}
+    try:
+        signature.bind(False, **options)
+    except TypeError as exc:
+        raise EnvironmentError(f"Unsupported accelerator reference-cycle API: {signature}") from exc
+    return lambda: reader(False, **options)
+
+
 def validate_layout(course, final, period, cases, run, jobs):
+    read_cycles = reference_cycle_reader(course)
     raw = final / "metrics.json"
     metrics = read(raw)
     metrics["CLOCK_PERIOD"] = period
@@ -177,7 +191,7 @@ def validate_layout(course, final, period, cases, run, jobs):
     if not netlist.is_file() or run([course_python(), "scripts/sim.py", "--gls", str(netlist),
                                     "--jobs", str(jobs), *cases]):
         return dict(report("failed", "Gate-level workload failed"), checks=checks)
-    return {"status": "passed", "metrics": course.ppa(metrics, course.ref_cycles(False)), "checks": checks}
+    return {"status": "passed", "metrics": course.ppa(metrics, read_cycles()), "checks": checks}
 
 
 def verify_baseline(revision, final):
@@ -222,6 +236,7 @@ def ppa(request, folder):
     overrides = ppa_settings(request["params"])
     repo, root, env, lane, identity = preflight(revision)
     source, course = stage_source(repo, revision, folder)
+    reference_cycle_reader(course)
     log = folder / "flow.log"
 
     def run(argv, captured=False):

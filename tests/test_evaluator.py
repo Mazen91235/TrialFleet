@@ -32,6 +32,19 @@ netlist.write_text('test netlist')
 
 
 class EvaluatorTests(unittest.TestCase):
+    def test_reference_cycles_accept_legacy_and_reject_unknown_signatures(self):
+        reader = runpy.run_path(str(EXAMPLE))["reference_cycle_reader"]
+        calls = []
+
+        def legacy(need_sim):
+            calls.append(need_sim)
+            return [3511, 17182]
+
+        self.assertEqual(reader(SimpleNamespace(ref_cycles=legacy))(), [3511, 17182])
+        self.assertEqual(calls, [False])
+        with self.assertRaisesRegex(RuntimeError, "Unsupported accelerator reference-cycle API"):
+            reader(SimpleNamespace(ref_cycles=lambda first, second: None))
+
     def test_verified_ppa_worker_packages_exact_config_signoff_and_netlist(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             folder = Path(temp)
@@ -43,10 +56,15 @@ class EvaluatorTests(unittest.TestCase):
                 (source / "scripts" / (child + ".py")).write_text("pass\n")
             stub = folder / "flow.py"
             stub.write_text(FAKE_FLOW)
+            def reference_cycles(need_sim, overlapped):
+                self.assertFalse(need_sim)
+                self.assertFalse(overlapped)
+                return [20, 30]
+
             course = SimpleNamespace(TESTS=["tests/public", "tests/regress", "tests/ppa"],
                                      clock_period=lambda path: json.loads((path / "resolved.json").read_text())
                                      ["CLOCK_PERIOD"], flow_checks=lambda metrics: ({"drc": 0}, metrics["clean"]),
-                                     ref_cycles=lambda _: [20, 30],
+                                     ref_cycles=reference_cycles,
                                      ppa=lambda metrics, cycles: {"time_ms": metrics["CLOCK_PERIOD"] * sum(cycles)})
             request = {"settings": {"revision": "123"}, "params": {"CLOCK_PERIOD": 21, "geometry": "compact"},
                        "phase": "verify", "lease": "mock-fixture", "threads": 2}
